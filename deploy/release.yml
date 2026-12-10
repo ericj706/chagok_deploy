@@ -1,0 +1,15 @@
+react:
+  repository: jaeui777/main_project_react
+  sha: f1aea8e9792442e8896d20c6a1863cb6ce6b66f5
+
+spring:
+  repository: limjunhee/chagok_java
+  sha: cce5601a5515367ea6b36cbeef0c0ec7c24bd510
+
+flutter:
+  repository: ericj706/chagok_app
+  sha: 1802faf3d7393e387a4c4aa7f9c9e9a8609ea6a0
+
+python:
+  repository: jaeui777/main_project_python
+  sha: 1b6a808b47c92aad85ff8184452a2bf741300114
