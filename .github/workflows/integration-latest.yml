@@ -1,0 +1,122 @@
+name: CHAGOK 최신 통합 검사
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: 최신 main 및 Spring-DB 검사
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Spring 최신 main 가져오기
+        uses: actions/checkout@v7
+        with:
+          repository: limjunhee/chagok_java
+          ref: main
+          path: spring-source
+          persist-credentials: false
+
+      - name: Python 최신 main 가져오기
+        uses: actions/checkout@v7
+        with:
+          repository: jaeui777/main_project_python
+          ref: main
+          path: python-source
+          persist-credentials: false
+
+      - name: React 최신 main 가져오기
+        uses: actions/checkout@v7
+        with:
+          repository: jaeui777/main_project_react
+          ref: main
+          path: react-source
+          persist-credentials: false
+
+      - name: Flutter 최신 main 가져오기
+        uses: actions/checkout@v7
+        with:
+          repository: ericj706/chagok_app
+          ref: main
+          path: flutter-source
+          persist-credentials: false
+
+      - name: 이번 실행의 커밋 기록
+        run: |
+          {
+            echo '## 이번 실행에서 확인한 커밋'
+            for part in spring python react flutter; do
+              sha="$(git -C "$part-source" rev-parse HEAD)"
+              echo "- $part: $sha"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Spring JAR 빌드
+        working-directory: spring-source
+        run: bash ./gradlew --no-daemon test bootJar
+
+      - name: 테스트 PostgreSQL 준비
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE chagok_ci LOGIN PASSWORD 'ci_only_password';"
+          sudo -u postgres createdb --owner=chagok_ci chagok_ci
+
+      - name: Spring 시작 및 DB 연결 확인
+        working-directory: spring-source
+        env:
+          SERVER_ADDRESS: 127.0.0.1
+          SERVER_PORT: '18080'
+          SPRING_DATASOURCE_URL: jdbc:postgresql://127.0.0.1:5432/chagok_ci
+          SPRING_DATASOURCE_USERNAME: chagok_ci
+          SPRING_DATASOURCE_PASSWORD: ci_only_password
+          SPRING_JPA_HIBERNATE_DDL_AUTO: create
+          SPRING_SQL_INIT_MODE: never
+        run: |
+          set -euo pipefail
+          export JWT_SECRET="$(openssl rand -base64 32)"
+
+          jar="$(find build/libs -maxdepth 1 -name '*.jar' ! -name '*-plain.jar' -print -quit)"
+          test -n "$jar"
+          java -jar "$jar" > "$RUNNER_TEMP/chagok-spring.log" 2>&1 &
+          spring_pid=$!
+          trap 'kill "$spring_pid" 2>/dev/null || true' EXIT
+
+          for attempt in {1..45}; do
+            if ! kill -0 "$spring_pid" 2>/dev/null; then
+              break
+            fi
+
+            status="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' \
+              http://127.0.0.1:18080/auth/user || true)"
+
+            if [[ "$status" == "401" || "$status" == "403" ]]; then
+              table_exists="$(PGPASSWORD="$SPRING_DATASOURCE_PASSWORD" \
+                psql -X -h 127.0.0.1 -U chagok_ci -d chagok_ci -tA \
+                -v ON_ERROR_STOP=1 \
+                -c "SELECT to_regclass('public.branch') IS NOT NULL")"
+
+              if [[ "$table_exists" == "t" ]]; then
+                echo "통과: Spring이 테스트 PostgreSQL에 branch 테이블을 생성했습니다."
+                exit 0
+              fi
+            fi
+
+            sleep 2
+          done
+
+          cat "$RUNNER_TEMP/chagok-spring.log"
+          exit 1
