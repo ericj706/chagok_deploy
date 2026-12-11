@@ -1,0 +1,50 @@
+name: CHAGOK Release Check
+
+on:
+  pull_request:
+    branches: [main, deploy]
+  push:
+    branches: [main, deploy]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-release:
+    name: 배포 목록 검사
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - run: python -m pip install PyYAML
+
+      - name: 네 파트의 배포 버전 확인
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          import yaml
+
+          release = yaml.safe_load(Path("deploy/release.yml").read_text(encoding="utf-8"))
+          expected = {"react", "spring", "flutter", "python"}
+
+          if not isinstance(release, dict) or set(release) != expected:
+              raise SystemExit("react, spring, flutter, python 네 항목을 확인하세요.")
+
+          for name, item in release.items():
+              if not isinstance(item, dict):
+                  raise SystemExit(f"{name}: repository와 sha가 필요합니다.")
+              repo = item.get("repository")
+              sha = item.get("sha")
+              if not isinstance(repo, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+                  raise SystemExit(f"{name}: repository는 계정명/저장소명 형식이어야 합니다.")
+              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  raise SystemExit(f"{name}: 40자리 커밋 SHA가 필요합니다.")
+              print(f"{name}: {repo} @ {sha[:7]}")
+          PY
