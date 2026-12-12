@@ -1,4 +1,4 @@
-name: CHAGOK 최신 통합 검사
+name: CHAGOK 최신 통합 연동 검사
 
 on:
   pull_request:
