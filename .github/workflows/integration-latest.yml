@@ -111,6 +111,50 @@ jobs:
 
               if [[ "$table_exists" == "t" ]]; then
                 echo "통과: Spring이 테스트 PostgreSQL에 branch 테이블을 생성했습니다."
+                base_url="http://127.0.0.1:$SERVER_PORT"
+
+                echo "테스트 DB에 샘플 지점 추가"
+                branch_id="$(PGPASSWORD="$SPRING_DATASOURCE_PASSWORD" \
+                  psql -X -h 127.0.0.1 -U chagok_ci -d chagok_ci -qAt \
+                    -v ON_ERROR_STOP=1 \
+                    -c "INSERT INTO public.branch
+                          (branch_code, name, open_time, close_time, status, updated_at)
+                        VALUES
+                          ('CI001', 'CI 테스트점', '09:00:00', '22:00:00', 'OPERATING', CURRENT_TIMESTAMP)
+                        RETURNING branch_id;")"
+
+                echo "테스트 회원 가입 및 로그인"
+                test_password="$(openssl rand -hex 16)"
+                login_json="$(jq -cn --arg password "$test_password" \
+                  '{loginId: "chagok_ci_member", password: $password}')"
+                signup_json="$(jq -c '. + {name: "CI 테스트 회원"}' <<< "$login_json")"
+                curl -fsS --max-time 15 --json "$signup_json" \
+                  -o /dev/null "$base_url/post_member"
+                token="$(curl -fsS --max-time 15 --json "$login_json" \
+                  "$base_url/login_member" | jq -er '.token | strings | select(length > 0)')"
+
+                echo "Spring 지점 조회 API 확인"
+                response_file="$RUNNER_TEMP/chagok-ci-branch.json"
+                http_status="$(curl -sS --max-time 15 \
+                  -H "Authorization: Bearer $token" \
+                  -o "$response_file" -w '%{http_code}' \
+                  "$base_url/get_branch?branchId=$branch_id")"
+                if [[ "$http_status" != "200" ]]; then
+                  echo "지점 조회 실패: HTTP $http_status"
+                  cat "$response_file"
+                  exit 1
+                fi
+
+                if ! jq -e --argjson id "$branch_id" \
+                  '.branchId == $id and .branchCode == "CI001" and
+                   .name == "CI 테스트점" and .status == "OPERATING"' \
+                  "$response_file" > /dev/null; then
+                  echo "지점 조회 실패: 응답 데이터가 샘플 지점과 다릅니다."
+                  cat "$response_file"
+                  exit 1
+                fi
+
+                echo "통과: GET /get_branch가 샘플 지점 CI001을 반환했습니다."
                 exit 0
               fi
             fi
