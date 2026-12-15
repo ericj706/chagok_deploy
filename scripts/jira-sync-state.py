@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from datetime import datetime, timedelta, timezone
 
 import yaml
 
@@ -107,11 +108,19 @@ def sync_repository(part, configured_repository, previous, preview):
             sent += 1
             continue
 
+        commit_date = (
+            datetime.fromisoformat(entry["commit"]["author"]["date"])
+            .astimezone(timezone(timedelta(hours=9)))
+            .date()
+            .isoformat()
+        )
+
         status = send_to_jira({
             "summary": summary[:255],
             "repository": repository,
             "commitUrl": f"{metadata['html_url']}/commit/{sha}",
             "commitLabel": f"github-{repository_id}-{sha}",
+            "commitDate": commit_date,
         })
         print(f"[{part}] 웹훅 전송 {sha[:7]} | HTTP {status}")
         sent += 1
