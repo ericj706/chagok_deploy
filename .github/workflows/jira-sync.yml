@@ -1,0 +1,67 @@
+name: ZU2 Jira 작업 등록
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Jira에 보내지 않고 대상 커밋만 확인
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chagok-jira-sync
+  queue: max
+
+jobs:
+  sync:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 배포 저장소 읽기
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: 마지막 확인 기록 가져오기
+        uses: actions/checkout@v7
+        with:
+          ref: jira-sync-state
+          path: .jira-sync-state
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: YAML 읽기 패키지 설치
+        run: python -m pip install PyYAML==6.0.3
+
+      - name: 네 저장소의 ZU2 커밋을 찾아 Jira로 전송
+        id: jira_sync
+        env:
+          JIRA_WEBHOOK_URL: ${{ secrets.JIRA_WEBHOOK_URL }}
+          JIRA_WEBHOOK_SECRET: ${{ secrets.JIRA_WEBHOOK_SECRET }}
+          JIRA_SYNC_PREVIEW: ${{ inputs.preview == true }}
+        run: python scripts/jira_sync.py .jira-sync-state/jira-sync-state.json
+
+      - name: 마지막 확인 기록 저장
+        if: ${{ !cancelled() && (steps.jira_sync.outcome == 'success' || steps.jira_sync.outcome == 'failure') && inputs.preview != true }}
+        working-directory: .jira-sync-state
+        run: |
+          set -euo pipefail
+          if [[ ! -f jira-sync-state.json ]]; then
+            exit 0
+          fi
+          git add -- jira-sync-state.json
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m 'Save Jira sync progress'
+          git push origin HEAD:refs/heads/jira-sync-state
