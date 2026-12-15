@@ -47,7 +47,7 @@ jobs:
           JIRA_WEBHOOK_URL: ${{ secrets.JIRA_WEBHOOK_URL }}
           JIRA_WEBHOOK_SECRET: ${{ secrets.JIRA_WEBHOOK_SECRET }}
           JIRA_SYNC_PREVIEW: ${{ inputs.preview == true }}
-        run: python scripts/jira_sync.py .jira-sync-state/jira-sync-state.json
+        run: python scripts/jira-sync-state.py .jira-sync-state/jira-sync-state.json
 
       - name: 마지막 확인 기록 저장
         if: ${{ !cancelled() && (steps.jira_sync.outcome == 'success' || steps.jira_sync.outcome == 'failure') && inputs.preview != true }}
