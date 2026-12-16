@@ -3,7 +3,43 @@ name: CHAGOK 최신 통합 연동 검사
 on:
   pull_request:
     branches: [main]
+
+  # Actions 화면에서 수동 실행
   workflow_dispatch:
+    inputs:
+      source_component:
+        description: 검사할 파트. all은 네 main을 검사합니다.
+        type: choice
+        options: [all, spring, python, react, flutter]
+        default: all
+
+      source_repository:
+        description: 변경된 소스의 계정명/저장소명
+        type: string
+        default: ''
+
+      source_ref:
+        description: 기본 CI에서 검사한 40자리 커밋 SHA
+        type: string
+        default: ''
+
+  # 다른 프로젝트의 CI에서 호출
+  workflow_call:
+    inputs:
+      source_component:
+        description: spring, python, react, flutter 중 하나
+        required: true
+        type: string
+
+      source_repository:
+        description: 변경된 소스의 계정명/저장소명
+        required: true
+        type: string
+
+      source_ref:
+        description: 기본 CI에서 검사한 40자리 커밋 SHA
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -15,37 +51,90 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Spring 최신 main 가져오기
+      # 재사용 호출에서는 github.repository가 호출한 프로젝트를 가리킵니다.
+      # 따라서 통합 검사 도구의 저장소를 명시합니다.
+      - name: 통합 검사 도구 가져오기
         uses: actions/checkout@v7
         with:
-          repository: limjunhee/chagok_java
-          ref: main
+          repository: ericj706/chagok_deploy
+          ref: ${{ github.repository == 'ericj706/chagok_deploy' && github.sha || 'main' }}
+          persist-credentials: false
+
+      - name: 전달된 소스 커밋 확인
+        env:
+          SOURCE_COMPONENT: ${{ inputs.source_component }}
+          SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+
+          component = os.environ.get("SOURCE_COMPONENT") or "all"
+          repository = os.environ.get("SOURCE_REPOSITORY", "")
+          ref = os.environ.get("SOURCE_REF", "")
+
+          if component == "all":
+              if repository or ref:
+                  raise SystemExit(
+                      "all 검사에서는 소스 저장소와 SHA를 비워 주세요."
+                  )
+          else:
+              if component not in {
+                  "spring",
+                  "python",
+                  "react",
+                  "flutter",
+              }:
+                  raise SystemExit(
+                      "source_component가 올바르지 않습니다."
+                  )
+
+              if not re.fullmatch(
+                  r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
+                  repository,
+              ):
+                  raise SystemExit(
+                      "source_repository는 계정명/저장소명이어야 합니다."
+                  )
+
+              if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                  raise SystemExit(
+                      "source_ref는 검사할 40자리 커밋 SHA여야 합니다."
+                  )
+
+          print("검사 대상:", component, repository, ref)
+          PY
+
+      - name: Spring 소스 가져오기
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source_component == 'spring' && inputs.source_repository || 'limjunhee/chagok_java' }}
+          ref: ${{ inputs.source_component == 'spring' && inputs.source_ref || 'main' }}
           path: spring-source
           persist-credentials: false
 
-      - name: Python 최신 main 가져오기
+      - name: Python 소스 가져오기
         uses: actions/checkout@v7
         with:
-          repository: jaeui777/main_project_python
-          ref: main
+          repository: ${{ inputs.source_component == 'python' && inputs.source_repository || 'jaeui777/main_project_python' }}
+          ref: ${{ inputs.source_component == 'python' && inputs.source_ref || 'main' }}
           path: python-source
           persist-credentials: false
 
-      - name: React 최신 main 가져오기
+      - name: React 소스 가져오기
         uses: actions/checkout@v7
         with:
-          repository: jaeui777/main_project_react
-          ref: main
+          repository: ${{ inputs.source_component == 'react' && inputs.source_repository || 'jaeui777/main_project_react' }}
+          ref: ${{ inputs.source_component == 'react' && inputs.source_ref || 'main' }}
           path: react-source
           persist-credentials: false
 
-      - name: Flutter 최신 main 가져오기
+      - name: Flutter 소스 가져오기
         uses: actions/checkout@v7
         with:
-          repository: ericj706/chagok_app
-          ref: main
+          repository: ${{ inputs.source_component == 'flutter' && inputs.source_repository || 'ericj706/chagok_app' }}
+          ref: ${{ inputs.source_component == 'flutter' && inputs.source_ref || 'main' }}
           path: flutter-source
           persist-credentials: false
 
@@ -53,6 +142,7 @@ jobs:
         run: |
           {
             echo '## 이번 실행에서 확인한 커밋'
+
             for part in spring python react flutter; do
               sha="$(git -C "$part-source" rev-parse HEAD)"
               echo "- $part: $sha"
@@ -71,28 +161,46 @@ jobs:
       - name: 테스트 PostgreSQL 준비
         run: |
           sudo systemctl start postgresql
-          sudo -u postgres psql -v ON_ERROR_STOP=1 \
+
+          sudo -u postgres psql \
+            -v ON_ERROR_STOP=1 \
             -c "CREATE ROLE chagok_ci LOGIN PASSWORD 'ci_only_password';"
-          sudo -u postgres createdb --owner=chagok_ci chagok_ci
+
+          sudo -u postgres createdb \
+            --owner=chagok_ci \
+            chagok_ci
 
       - name: Spring 시작 및 DB 연결 확인
         working-directory: spring-source
         env:
           SERVER_ADDRESS: 127.0.0.1
           SERVER_PORT: '18080'
+
           SPRING_DATASOURCE_URL: jdbc:postgresql://127.0.0.1:5432/chagok_ci
           SPRING_DATASOURCE_USERNAME: chagok_ci
           SPRING_DATASOURCE_PASSWORD: ci_only_password
+
           SPRING_JPA_HIBERNATE_DDL_AUTO: create
           SPRING_SQL_INIT_MODE: never
+
         run: |
           set -euo pipefail
+
           export JWT_SECRET="$(openssl rand -base64 32)"
 
-          jar="$(find build/libs -maxdepth 1 -name '*.jar' ! -name '*-plain.jar' -print -quit)"
+          jar="$(find build/libs \
+            -maxdepth 1 \
+            -name '*.jar' \
+            ! -name '*-plain.jar' \
+            -print -quit)"
+
           test -n "$jar"
-          java -jar "$jar" > "$RUNNER_TEMP/chagok-spring.log" 2>&1 &
+
+          java -jar "$jar" \
+            > "$RUNNER_TEMP/chagok-spring.log" 2>&1 &
+
           spring_pid=$!
+
           trap 'kill "$spring_pid" 2>/dev/null || true' EXIT
 
           for attempt in {1..45}; do
@@ -100,61 +208,106 @@ jobs:
               break
             fi
 
-            status="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' \
+            status="$(curl -s --max-time 2 \
+              -o /dev/null \
+              -w '%{http_code}' \
               http://127.0.0.1:18080/auth/user || true)"
 
             if [[ "$status" == "401" || "$status" == "403" ]]; then
               table_exists="$(PGPASSWORD="$SPRING_DATASOURCE_PASSWORD" \
-                psql -X -h 127.0.0.1 -U chagok_ci -d chagok_ci -tA \
-                -v ON_ERROR_STOP=1 \
-                -c "SELECT to_regclass('public.branch') IS NOT NULL")"
+                psql -X \
+                  -h 127.0.0.1 \
+                  -U chagok_ci \
+                  -d chagok_ci \
+                  -tA \
+                  -v ON_ERROR_STOP=1 \
+                  -c "SELECT to_regclass('public.branch') IS NOT NULL")"
 
               if [[ "$table_exists" == "t" ]]; then
-                echo "통과: Spring이 테스트 PostgreSQL에 branch 테이블을 생성했습니다."
+                echo "통과: Spring이 테스트 DB에 branch 테이블을 생성했습니다."
+
                 base_url="http://127.0.0.1:$SERVER_PORT"
 
-                echo "테스트 DB에 샘플 지점 추가"
                 branch_id="$(PGPASSWORD="$SPRING_DATASOURCE_PASSWORD" \
-                  psql -X -h 127.0.0.1 -U chagok_ci -d chagok_ci -qAt \
+                  psql -X \
+                    -h 127.0.0.1 \
+                    -U chagok_ci \
+                    -d chagok_ci \
+                    -qAt \
                     -v ON_ERROR_STOP=1 \
                     -c "INSERT INTO public.branch
-                          (branch_code, name, open_time, close_time, status, updated_at)
+                          (
+                            branch_code,
+                            name,
+                            open_time,
+                            close_time,
+                            status,
+                            updated_at
+                          )
                         VALUES
-                          ('CI001', 'CI 테스트점', '09:00:00', '22:00:00', 'OPERATING', CURRENT_TIMESTAMP)
+                          (
+                            'CI001',
+                            'CI 테스트점',
+                            '09:00:00',
+                            '22:00:00',
+                            'OPERATING',
+                            CURRENT_TIMESTAMP
+                          )
                         RETURNING branch_id;")"
 
-                echo "테스트 회원 가입 및 로그인"
                 test_password="$(openssl rand -hex 16)"
-                login_json="$(jq -cn --arg password "$test_password" \
-                  '{loginId: "chagok_ci_member", password: $password}')"
-                signup_json="$(jq -c '. + {name: "CI 테스트 회원"}' <<< "$login_json")"
-                curl -fsS --max-time 15 --json "$signup_json" \
-                  -o /dev/null "$base_url/post_member"
-                token="$(curl -fsS --max-time 15 --json "$login_json" \
-                  "$base_url/login_member" | jq -er '.token | strings | select(length > 0)')"
 
-                echo "Spring 지점 조회 API 확인"
+                login_json="$(jq -cn \
+                  --arg password "$test_password" \
+                  '{
+                    loginId: "chagok_ci_member",
+                    password: $password
+                  }')"
+
+                signup_json="$(jq -c \
+                  '. + {name: "CI 테스트 회원"}' \
+                  <<< "$login_json")"
+
+                curl -fsS --max-time 15 \
+                  --json "$signup_json" \
+                  -o /dev/null \
+                  "$base_url/post_member"
+
+                token="$(curl -fsS --max-time 15 \
+                  --json "$login_json" \
+                  "$base_url/login_member" \
+                  | jq -er '.token | strings | select(length > 0)')"
+
+                echo "::add-mask::$token"
+
                 response_file="$RUNNER_TEMP/chagok-ci-branch.json"
+
                 http_status="$(curl -sS --max-time 15 \
                   -H "Authorization: Bearer $token" \
-                  -o "$response_file" -w '%{http_code}' \
+                  -o "$response_file" \
+                  -w '%{http_code}' \
                   "$base_url/get_branch?branchId=$branch_id")"
+
                 if [[ "$http_status" != "200" ]]; then
                   echo "지점 조회 실패: HTTP $http_status"
                   cat "$response_file"
                   exit 1
                 fi
 
-                if ! jq -e --argjson id "$branch_id" \
-                  '.branchId == $id and .branchCode == "CI001" and
-                   .name == "CI 테스트점" and .status == "OPERATING"' \
+                if ! jq -e \
+                  --argjson id "$branch_id" \
+                  '.branchId == $id
+                   and .branchCode == "CI001"
+                   and .name == "CI 테스트점"
+                   and .status == "OPERATING"' \
                   "$response_file" > /dev/null; then
-                  echo "지점 조회 실패: 응답 데이터가 샘플 지점과 다릅니다."
+
+                  echo "지점 조회 응답 데이터가 다릅니다."
                   cat "$response_file"
                   exit 1
                 fi
 
-                echo "통과: GET /get_branch가 샘플 지점 CI001을 반환했습니다."
+                echo "통과: GET /get_branch가 CI001을 반환했습니다."
                 exit 0
               fi
             fi
