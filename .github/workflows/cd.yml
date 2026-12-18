@@ -1,0 +1,112 @@
+name: CHAGOK CD - deploy 브랜치 연결 확인
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_component:
+        description: 요청할 파트
+        required: true
+        type: choice
+        options:
+          - spring
+          - python
+          - react
+          - flutter
+        default: spring
+
+      source_repository:
+        description: 소스 저장소의 계정명/저장소명
+        required: true
+        type: string
+
+      source_ref:
+        description: CI를 통과한 소스 main의 40자리 커밋 SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  receive:
+    name: deploy 브랜치에서 요청 확인
+
+    # 실제 작업은 deploy 브랜치에서만 실행합니다.
+    if: github.ref == 'refs/heads/deploy'
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: 전달값 확인 및 실행 정보 기록
+        env:
+          SOURCE_COMPONENT: ${{ inputs.source_component }}
+          SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+
+        run: |
+          python - <<'PY'
+          import os
+          import re
+
+          component = os.environ["SOURCE_COMPONENT"].strip().lower()
+          repository = os.environ["SOURCE_REPOSITORY"].strip().lower()
+          source_ref = os.environ["SOURCE_REF"].strip()
+
+          allowed = {
+              "spring": {
+                  "limjunhee/chagok_java",
+                  "ericj706/chagok_java",
+              },
+              "python": {
+                  "jaeui777/main_project_python",
+                  "ericj706/chagok_python",
+              },
+              "react": {
+                  "jaeui777/main_project_react",
+                  "ericj706/chagok_react",
+              },
+              "flutter": {
+                  "ericj706/chagok_flutter",
+                  "ericj706/chagok_app",
+              },
+          }
+
+          if component not in allowed:
+              raise SystemExit("허용되지 않은 파트입니다.")
+
+          if repository not in allowed[component]:
+              raise SystemExit("파트와 소스 저장소가 맞지 않습니다.")
+
+          if not re.fullmatch(r"[0-9a-f]{40}", source_ref):
+              raise SystemExit(
+                  "소스 SHA는 40자리 소문자 16진수여야 합니다."
+              )
+
+          summary = [
+              "## deploy 브랜치 CD 연결 확인",
+              "",
+              f"- CD 설정 저장소: {os.environ['GITHUB_REPOSITORY']}",
+              f"- CD 실행 브랜치: {os.environ['GITHUB_REF_NAME']}",
+              f"- CD 설정 커밋: {os.environ['GITHUB_SHA']}",
+              f"- 요청한 파트: {component}",
+              f"- 배포할 소스 저장소: {repository}",
+              f"- 배포할 소스 커밋: {source_ref}",
+              "",
+              "현재 단계는 요청 연결과 입력 형식 확인입니다.",
+              "소스 커밋 존재·CI 성공 재검증 및 AWS 배포는 아직 실행하지 않습니다.",
+              "",
+          ]
+
+          print(
+              f"요청 확인: {component} / "
+              f"{repository} / {source_ref}"
+          )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8",
+          ) as out:
+              out.write("\n".join(summary))
+          PY
