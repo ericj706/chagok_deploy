@@ -1,0 +1,216 @@
+"""AWS-side deployment orchestration. All external arguments use argv/JSON, not eval."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import time
+from urllib.error import HTTPError
+from urllib.request import urlopen
+
+from release import emit, summary
+
+STATE = Path("previous-state.json")
+
+
+def aws(*args, capture=True):
+    result = subprocess.run(["aws", *args], check=True, text=True,
+                            stdout=subprocess.PIPE if capture else None)
+    return result.stdout.strip() if capture else ""
+
+
+def read_state(bucket):
+    result = subprocess.run(
+        ["aws", "s3api", "get-object", "--bucket", bucket, "--key", "current/release.json", str(STATE)],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if result.returncode:
+        if "NoSuchKey" not in result.stderr and "404" not in result.stderr:
+            raise RuntimeError("Cannot read deployment state: " + result.stderr)
+        STATE.write_text("{}\n", encoding="utf-8")
+    value = json.loads(STATE.read_text(encoding="utf-8"))
+    if value:
+        if value.get("web_bucket") != os.environ["WEB_BUCKET"]:
+            raise ValueError("WEB_BUCKET differs from the previous environment. Use a separate DEPLOY_BUCKET.")
+        if value.get("ec2_instance_id") != os.environ["EC2_INSTANCE_ID"]:
+            raise ValueError("EC2 differs from the previous environment. Use a separate DEPLOY_BUCKET.")
+    return value
+
+
+def state():
+    old = read_state(os.environ["DEPLOY_BUCKET"])
+    changed = old.get("release_id") != os.environ["RELEASE_ID"]
+    emit({"changed": str(changed).lower()})
+    summary("New release required." if changed else "This exact source/config/model version is already deployed.")
+
+
+def stage():
+    bucket, rid = os.environ["DEPLOY_BUCKET"], os.environ["RELEASE_ID"]
+    script = Path("scripts/deploy_backend.py")
+    digest = hashlib.sha256(script.read_bytes()).hexdigest()
+    Path("deployer.sha256").write_text(digest, encoding="ascii")
+    prefix = f"s3://{bucket}/releases/{rid}"
+    for filename in ("backend.tar.gz", "backend.tar.gz.sha256", "release.json"):
+        aws("s3", "cp", "artifacts/" + filename, prefix + "/" + filename, "--only-show-errors")
+    aws("s3", "cp", str(script), prefix + "/deploy_backend.py", "--only-show-errors")
+    aws("s3", "sync", "artifacts/web", prefix + "/web/", "--only-show-errors")
+    Path("bundle-uploaded").touch()
+
+
+def wait_command(command_id, timeout=2000):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = subprocess.run(
+            ["aws", "ssm", "get-command-invocation", "--command-id", command_id,
+             "--instance-id", os.environ["EC2_INSTANCE_ID"], "--output", "json"],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        if result.returncode:
+            if "InvocationDoesNotExist" in result.stderr:
+                time.sleep(5)
+                continue
+            raise RuntimeError("SSM status lookup failed: " + result.stderr)
+        invocation = json.loads(result.stdout)
+        status = invocation["Status"]
+        if status == "Success":
+            print(invocation.get("StandardOutputContent", ""))
+            return
+        if status in {"Failed", "TimedOut", "Cancelled"}:
+            print(invocation.get("StandardOutputContent", ""))
+            print(invocation.get("StandardErrorContent", ""))
+            raise RuntimeError("SSM deployment command ended with " + status)
+        time.sleep(10)
+    subprocess.run(["aws", "ssm", "cancel-command", "--command-id", command_id], check=False)
+    raise RuntimeError("Timed out waiting for SSM; cancellation was requested.")
+
+
+def backend(mode):
+    bucket, rid = os.environ["DEPLOY_BUCKET"], os.environ["RELEASE_ID"]
+    instance = os.environ["EC2_INSTANCE_ID"]
+    prefix = f"s3://{bucket}/releases/{rid}"
+    script = f"/opt/chagok/incoming/{rid}/deploy_backend.py"
+    digest = Path("deployer.sha256").read_text(encoding="ascii").strip()
+    old = json.loads(STATE.read_text(encoding="utf-8"))
+    argv = [
+        "python3", script, mode, "--bucket", bucket, "--release-id", rid,
+        "--models-uri", os.environ["MODELS_S3_URI"],
+        "--previous-id", old.get("release_id", ""),
+    ]
+    checker = (
+        "import hashlib,pathlib; "
+        f"assert hashlib.sha256(pathlib.Path({script!r}).read_bytes()).hexdigest()=={digest!r}"
+    )
+    commands = [
+        "set -eu",
+        "export AWS_DEFAULT_REGION=" + shlex.quote(os.environ["AWS_REGION"]),
+        "mkdir -p " + shlex.quote(str(Path(script).parent)),
+        "chmod 700 " + shlex.quote(str(Path(script).parent)),
+        shlex.join(["aws", "s3", "cp", prefix + "/deploy_backend.py", script, "--only-show-errors"]),
+        shlex.join(["python3", "-c", checker]),
+        shlex.join(argv),
+    ]
+    payload = {
+        "DocumentName": "AWS-RunShellScript",
+        "InstanceIds": [instance],
+        "TimeoutSeconds": 1800,
+        "Parameters": {"commands": commands, "executionTimeout": ["1800"]},
+        "Comment": f"CHAGOK {mode} {rid}",
+    }
+    Path("ssm-command.json").write_text(json.dumps(payload), encoding="utf-8")
+    command_id = json.loads(aws("ssm", "send-command", "--cli-input-json", "file://ssm-command.json"))["Command"]["CommandId"]
+    print(f"SSM command: {command_id}")
+    wait_command(command_id)
+
+
+def publish_web(release_id):
+    source = f"s3://{os.environ['DEPLOY_BUCKET']}/releases/{release_id}/web/"
+    destination = f"s3://{os.environ['WEB_BUCKET']}/"
+    # Retain old hashed assets so open browser tabs and rollback can still use them.
+    aws("s3", "sync", source, destination, "--exclude", "*", "--include", "assets/*",
+        "--cache-control", "public,max-age=31536000,immutable", "--only-show-errors")
+    aws("s3", "sync", source, destination, "--exclude", "assets/*", "--exclude", "index.html",
+        "--cache-control", "no-cache", "--only-show-errors")
+    aws("s3", "cp", source + "index.html", destination + "index.html",
+        "--content-type", "text/html; charset=utf-8", "--cache-control", "no-store",
+        "--only-show-errors")
+    distribution = os.environ["CLOUDFRONT_DISTRIBUTION_ID"]
+    invalidation = json.loads(aws("cloudfront", "create-invalidation", "--distribution-id", distribution,
+                                  "--paths", "/*"))["Invalidation"]["Id"]
+    aws("cloudfront", "wait", "invalidation-completed", "--distribution-id", distribution,
+        "--id", invalidation)
+
+
+def web():
+    Path("web-started").touch()
+    publish_web(os.environ["RELEASE_ID"])
+
+
+def verify():
+    base = os.environ["PUBLIC_BASE_URL"].rstrip("/")
+    rid = os.environ["RELEASE_ID"]
+    with urlopen(base + "/?release=" + rid, timeout=30) as response:
+        html = response.read().decode("utf-8")
+    if f'name="chagok-release" content="{rid}"' not in html:
+        raise RuntimeError("CloudFront is not serving the expected React release.")
+    try:
+        with urlopen(base + "/backend/auth/user", timeout=30):
+            raise RuntimeError("Protected API unexpectedly allowed an anonymous request.")
+    except HTTPError as error:
+        if error.code not in (401, 403):
+            raise RuntimeError("Public Spring API returned an unexpected status.") from error
+        try:
+            payload = json.load(error)
+        except (ValueError, UnicodeDecodeError) as invalid:
+            raise RuntimeError('Expected a Spring JSON error, not an S3/CloudFront error page.') from invalid
+        if not isinstance(payload, dict) or payload.get('status') != error.code:
+            raise RuntimeError('The public /backend route did not return the Spring error format.')
+    current = json.loads(Path("artifacts/release.json").read_text(encoding="utf-8"))
+    current.update({"web_bucket": os.environ["WEB_BUCKET"],
+                    "ec2_instance_id": os.environ["EC2_INSTANCE_ID"],
+                    "deployment_config": os.environ["GITHUB_SHA"]})
+    Path("current-release.json").write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+    aws("s3", "cp", "current-release.json",
+        f"s3://{os.environ['DEPLOY_BUCKET']}/current/release.json", "--only-show-errors")
+    summary("## Deployment successful\n- Release: " + rid + "\n- URL: " + base)
+
+
+def rollback():
+    if not Path("bundle-uploaded").exists():
+        print("No uploaded bundle; live services were not changed by this run.")
+        return
+    errors = []
+    try:
+        backend("rollback")
+    except (RuntimeError, subprocess.CalledProcessError) as error:
+        errors.append(str(error))
+    old = json.loads(STATE.read_text(encoding="utf-8"))
+    if Path("web-started").exists():
+        if old.get("release_id"):
+            try:
+                publish_web(old["release_id"])
+            except (RuntimeError, subprocess.CalledProcessError) as error:
+                errors.append(str(error))
+        else:
+            print("First deployment has no prior web release to restore.")
+    if errors:
+        raise RuntimeError("Rollback needs attention: " + "; ".join(errors))
+    summary("Deployment failed. The previous known backend/web release was restored where available.")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["state", "stage", "backend", "web", "verify", "rollback"])
+    args = parser.parse_args()
+    if args.command == "backend":
+        backend("activate")
+    else:
+        globals()[args.command]()
+
+
+if __name__ == "__main__":
+    main()
+

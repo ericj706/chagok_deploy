@@ -41,6 +41,12 @@ on:
         required: true
         type: string
 
+      manifest_json:
+        description: Optional CD manifest with all four immutable source versions
+        required: false
+        type: string
+        default: ''
+
 permissions:
   contents: read
 
@@ -60,81 +66,45 @@ jobs:
           ref: ${{ github.repository == 'ericj706/chagok_deploy' && github.sha || 'main' }}
           persist-credentials: false
 
-      - name: 전달된 소스 커밋 확인
+      - name: Resolve and validate exact source versions
+        id: sources
         env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_COMPONENT: ${{ inputs.source_component }}
           SOURCE_REPOSITORY: ${{ inputs.source_repository }}
           SOURCE_REF: ${{ inputs.source_ref }}
-        run: |
-          python - <<'PY'
-          import os
-          import re
-
-          component = os.environ.get("SOURCE_COMPONENT") or "all"
-          repository = os.environ.get("SOURCE_REPOSITORY", "")
-          ref = os.environ.get("SOURCE_REF", "")
-
-          if component == "all":
-              if repository or ref:
-                  raise SystemExit(
-                      "all 검사에서는 소스 저장소와 SHA를 비워 주세요."
-                  )
-          else:
-              if component not in {
-                  "spring",
-                  "python",
-                  "react",
-                  "flutter",
-              }:
-                  raise SystemExit(
-                      "source_component가 올바르지 않습니다."
-                  )
-
-              if not re.fullmatch(
-                  r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",
-                  repository,
-              ):
-                  raise SystemExit(
-                      "source_repository는 계정명/저장소명이어야 합니다."
-                  )
-
-              if not re.fullmatch(r"[0-9a-f]{40}", ref):
-                  raise SystemExit(
-                      "source_ref는 검사할 40자리 커밋 SHA여야 합니다."
-                  )
-
-          print("검사 대상:", component, repository, ref)
-          PY
+          MANIFEST_JSON: ${{ inputs.manifest_json }}
+        run: python scripts/integration_plan.py
 
       - name: Spring 소스 가져오기
         uses: actions/checkout@v7
         with:
-          repository: ${{ inputs.source_component == 'spring' && inputs.source_repository || 'limjunhee/chagok_java' }}
-          ref: ${{ inputs.source_component == 'spring' && inputs.source_ref || 'main' }}
+          repository: ${{ steps.sources.outputs.spring_repository }}
+          ref: ${{ steps.sources.outputs.spring_sha }}
           path: spring-source
           persist-credentials: false
 
       - name: Python 소스 가져오기
         uses: actions/checkout@v7
         with:
-          repository: ${{ inputs.source_component == 'python' && inputs.source_repository || 'jaeui777/main_project_python' }}
-          ref: ${{ inputs.source_component == 'python' && inputs.source_ref || 'main' }}
+          repository: ${{ steps.sources.outputs.python_repository }}
+          ref: ${{ steps.sources.outputs.python_sha }}
           path: python-source
           persist-credentials: false
 
       - name: React 소스 가져오기
         uses: actions/checkout@v7
         with:
-          repository: ${{ inputs.source_component == 'react' && inputs.source_repository || 'jaeui777/main_project_react' }}
-          ref: ${{ inputs.source_component == 'react' && inputs.source_ref || 'main' }}
+          repository: ${{ steps.sources.outputs.react_repository }}
+          ref: ${{ steps.sources.outputs.react_sha }}
           path: react-source
           persist-credentials: false
 
       - name: Flutter 소스 가져오기
         uses: actions/checkout@v7
         with:
-          repository: ${{ inputs.source_component == 'flutter' && inputs.source_repository || 'ericj706/chagok_app' }}
-          ref: ${{ inputs.source_component == 'flutter' && inputs.source_ref || 'main' }}
+          repository: ${{ steps.sources.outputs.flutter_repository }}
+          ref: ${{ steps.sources.outputs.flutter_sha }}
           path: flutter-source
           persist-credentials: false
 

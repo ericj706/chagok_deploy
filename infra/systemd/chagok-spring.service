@@ -1,0 +1,22 @@
+[Unit]
+Description=CHAGOK Spring API
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/opt/chagok/current/spring/app.jar
+
+[Service]
+Type=simple
+User=chagok
+Group=chagok
+WorkingDirectory=/var/lib/chagok
+EnvironmentFile=/etc/chagok/spring.env
+ExecStart=/usr/bin/java -jar /opt/chagok/current/spring/app.jar --server.address=127.0.0.1 --server.port=8080 --spring.jpa.hibernate.ddl-auto=validate --spring.sql.init.mode=never --app.plate-api.base-url=http://127.0.0.1:8000
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

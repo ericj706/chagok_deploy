@@ -1,112 +1,202 @@
-name: CHAGOK CD - deploy 브랜치 연결 확인
+name: CHAGOK AWS production CD
 
 on:
   workflow_dispatch:
     inputs:
       source_component:
-        description: 요청할 파트
-        required: true
+        description: all automatically resolves successful current main versions
         type: choice
-        options:
-          - spring
-          - python
-          - react
-          - flutter
-        default: spring
-
+        options: [all, spring, python, react, flutter]
+        default: all
       source_repository:
-        description: 소스 저장소의 계정명/저장소명
-        required: true
+        description: Optional compatibility input; leave empty for all
         type: string
-
+        default: ''
       source_ref:
-        description: CI를 통과한 소스 main의 40자리 커밋 SHA
-        required: true
+        description: Optional full SHA; current main with successful CI only
         type: string
+        default: ''
 
 permissions:
   contents: read
 
+# One deployment at a time; do not interrupt an EC2 switch or rollback.
+concurrency:
+  group: chagok-production
+  cancel-in-progress: false
+
 jobs:
-  receive:
-    name: deploy 브랜치에서 요청 확인
-
-    # 실제 작업은 deploy 브랜치에서만 실행합니다.
+  plan:
     if: github.ref == 'refs/heads/deploy'
-
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-
+    outputs:
+      manifest_json: ${{ steps.plan.outputs.manifest_json }}
+      release_id: ${{ steps.plan.outputs.release_id }}
+      spring_repository: ${{ steps.plan.outputs.spring_repository }}
+      spring_sha: ${{ steps.plan.outputs.spring_sha }}
+      python_repository: ${{ steps.plan.outputs.python_repository }}
+      python_sha: ${{ steps.plan.outputs.python_sha }}
+      react_repository: ${{ steps.plan.outputs.react_repository }}
+      react_sha: ${{ steps.plan.outputs.react_sha }}
     steps:
-      - name: 전달값 확인 및 실행 정보 기록
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: plan
+        name: Validate AWS settings and exact successful source CI versions
         env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_COMPONENT: ${{ inputs.source_component }}
           SOURCE_REPOSITORY: ${{ inputs.source_repository }}
           SOURCE_REF: ${{ inputs.source_ref }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          DEPLOY_BUCKET: ${{ vars.DEPLOY_BUCKET }}
+          WEB_BUCKET: ${{ vars.WEB_BUCKET }}
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+          PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+          MODELS_S3_URI: ${{ vars.MODELS_S3_URI }}
+          DEPLOY_CONFIG_VERSION: ${{ vars.DEPLOY_CONFIG_VERSION }}
+        run: python scripts/release.py plan
 
+  integration:
+    needs: plan
+    uses: ./.github/workflows/integration-latest.yml
+    with:
+      source_component: all
+      source_repository: ''
+      source_ref: ''
+      manifest_json: ${{ needs.plan.outputs.manifest_json }}
+
+  deploy:
+    needs: [plan, integration]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      DEPLOY_BUCKET: ${{ vars.DEPLOY_BUCKET }}
+      WEB_BUCKET: ${{ vars.WEB_BUCKET }}
+      EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+      CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+      PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+      MODELS_S3_URI: ${{ vars.MODELS_S3_URI }}
+      RELEASE_ID: ${{ needs.plan.outputs.release_id }}
+      AWS_PAGER: ''
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: AWS short-lived credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: chagok-${{ github.run_id }}
+          role-duration-seconds: 7200
+      - name: Read last successful deployment
+        id: state
+        run: python scripts/aws_deploy.py state
+      - name: Exact Spring source
+        if: steps.state.outputs.changed == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.spring_repository }}
+          ref: ${{ needs.plan.outputs.spring_sha }}
+          path: spring-source
+          persist-credentials: false
+      - name: Exact Python source
+        if: steps.state.outputs.changed == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.python_repository }}
+          ref: ${{ needs.plan.outputs.python_sha }}
+          path: python-source
+          persist-credentials: false
+      - name: Exact React source
+        if: steps.state.outputs.changed == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.react_repository }}
+          ref: ${{ needs.plan.outputs.react_sha }}
+          path: react-source
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        if: steps.state.outputs.changed == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v7
+        if: steps.state.outputs.changed == 'true'
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7
+        if: steps.state.outputs.changed == 'true'
+        with:
+          node-version: '24'
+      - name: Build and test executable Spring JAR
+        if: steps.state.outputs.changed == 'true'
+        working-directory: spring-source
+        run: bash ./gradlew --no-daemon test bootJar
+      - name: Build and test React for the CloudFront backend route
+        if: steps.state.outputs.changed == 'true'
+        working-directory: react-source
+        env:
+          VITE_API_URL: /backend
+          VITE_WOOK_API_URL: /backend
+          VITE_WOOK_MANAGEMENT_API_URL: /backend
+        run: |
+          npm ci
+          npm run lint
+          npm test -- --run
+          npm run build
+      - name: Resolve CPU dependencies with exact wheel hashes
+        if: steps.state.outputs.changed == 'true'
+        run: |
+          python -m compileall -q python-source/Controller python-source/Service python-source/AppStart.py
+          python -m pip install --dry-run --ignore-installed --only-binary=:all: \
+            --index-url https://download.pytorch.org/whl/cpu \
+            --report torch-report.json torch torchvision
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path('torch-report.json').read_text())
+          pins = [f"{x['metadata']['name']}=={x['metadata']['version']}"
+                  for x in report['install'] if x['metadata']['name'] in ('torch', 'torchvision')]
+          if len(pins) != 2:
+              raise SystemExit('CPU torch/torchvision versions were not resolved.')
+          Path('cpu-constraints.txt').write_text('\n'.join(pins) + '\n')
+          PY
+          python -m pip install --dry-run --ignore-installed --only-binary=:all: \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            -c cpu-constraints.txt -r python-source/requirements.txt --report dependency-report.json
+      - name: Package immutable release
+        if: steps.state.outputs.changed == 'true'
+        env:
+          MANIFEST_JSON: ${{ needs.plan.outputs.manifest_json }}
         run: |
           python - <<'PY'
-          import os
-          import re
-
-          component = os.environ["SOURCE_COMPONENT"].strip().lower()
-          repository = os.environ["SOURCE_REPOSITORY"].strip().lower()
-          source_ref = os.environ["SOURCE_REF"].strip()
-
-          allowed = {
-              "spring": {
-                  "limjunhee/chagok_java",
-                  "ericj706/chagok_java",
-              },
-              "python": {
-                  "jaeui777/main_project_python",
-                  "ericj706/chagok_python",
-              },
-              "react": {
-                  "jaeui777/main_project_react",
-                  "ericj706/chagok_react",
-              },
-              "flutter": {
-                  "ericj706/chagok_flutter",
-                  "ericj706/chagok_app",
-              },
-          }
-
-          if component not in allowed:
-              raise SystemExit("허용되지 않은 파트입니다.")
-
-          if repository not in allowed[component]:
-              raise SystemExit("파트와 소스 저장소가 맞지 않습니다.")
-
-          if not re.fullmatch(r"[0-9a-f]{40}", source_ref):
-              raise SystemExit(
-                  "소스 SHA는 40자리 소문자 16진수여야 합니다."
-              )
-
-          summary = [
-              "## deploy 브랜치 CD 연결 확인",
-              "",
-              f"- CD 설정 저장소: {os.environ['GITHUB_REPOSITORY']}",
-              f"- CD 실행 브랜치: {os.environ['GITHUB_REF_NAME']}",
-              f"- CD 설정 커밋: {os.environ['GITHUB_SHA']}",
-              f"- 요청한 파트: {component}",
-              f"- 배포할 소스 저장소: {repository}",
-              f"- 배포할 소스 커밋: {source_ref}",
-              "",
-              "현재 단계는 요청 연결과 입력 형식 확인입니다.",
-              "소스 커밋 존재·CI 성공 재검증 및 AWS 배포는 아직 실행하지 않습니다.",
-              "",
-          ]
-
-          print(
-              f"요청 확인: {component} / "
-              f"{repository} / {source_ref}"
-          )
-
-          with open(
-              os.environ["GITHUB_STEP_SUMMARY"],
-              "a",
-              encoding="utf-8",
-          ) as out:
-              out.write("\n".join(summary))
+          import json, os
+          from pathlib import Path
+          Path('release.json').write_text(json.dumps(json.loads(os.environ['MANIFEST_JSON'])))
           PY
+          python scripts/package_release.py --release-id "$RELEASE_ID" --dependency-report dependency-report.json
+      - name: Upload versioned deployment artifacts
+        if: steps.state.outputs.changed == 'true'
+        run: python scripts/aws_deploy.py stage
+      - name: SSM activate EC2 backend and verify model readiness
+        if: steps.state.outputs.changed == 'true'
+        run: python scripts/aws_deploy.py backend
+      - name: Publish React and invalidate CloudFront
+        if: steps.state.outputs.changed == 'true'
+        run: python scripts/aws_deploy.py web
+      - name: Verify public routes and commit successful release state
+        if: steps.state.outputs.changed == 'true'
+        run: python scripts/aws_deploy.py verify
+      - name: Restore previous managed backend and React release on failure
+        if: failure() && steps.state.outputs.changed == 'true'
+        run: python scripts/aws_deploy.py rollback

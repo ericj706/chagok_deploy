@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.env
+*.env
+!.env.example
+artifacts/
+*-source/
+*-report.json
+release.json
+previous-state.json
+current-release.json
+ssm-command.json
+deployer.sha256
+cpu-constraints.txt
+bundle-uploaded
+web-started

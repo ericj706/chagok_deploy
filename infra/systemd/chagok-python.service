@@ -1,0 +1,25 @@
+[Unit]
+Description=CHAGOK FastAPI AI server
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/opt/chagok/current/python/AppStart.py
+
+[Service]
+Type=simple
+User=chagok
+Group=chagok
+WorkingDirectory=/opt/chagok/current/python
+EnvironmentFile=/etc/chagok/python.env
+Environment=CHAGOK_DATA=/opt/chagok/current/models/chagokdata
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/chagok/current/venv/bin/python -m uvicorn AppStart:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,56 @@
+name: Deploy configuration CI and source CI collection
+
+on:
+  pull_request:
+    branches: [main, deploy]
+  push:
+    branches: [main, deploy]
+  workflow_dispatch:
+  schedule:
+    - cron: '*/5 * * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Deployment script regression tests
+        run: python -m unittest discover -s tests -v
+      - name: Python and bootstrap syntax
+        run: |
+          python -m compileall -q scripts tests
+          bash -n infra/bootstrap-ec2.sh
+      - name: GitHub Actions workflow validation
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 \
+            -shellcheck= -pyflakes= .github/workflows/ci.yml \
+            .github/workflows/cd.yml .github/workflows/integration-latest.yml
+
+  collect:
+    name: Collect successful main CI versions
+    needs: check
+    if: >-
+      vars.CD_ENABLED == 'true' && github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Request deploy branch CD when new successful CI exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release.py collect

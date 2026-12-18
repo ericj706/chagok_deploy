@@ -1,0 +1,22 @@
+{
+  "spring": {
+    "repository": "limjunhee/chagok_java",
+    "workflow": "java-ci.yml",
+    "aws_deploy": true
+  },
+  "python": {
+    "repository": "jaeui777/main_project_python",
+    "workflow": "python-ci.yml",
+    "aws_deploy": true
+  },
+  "react": {
+    "repository": "jaeui777/main_project_react",
+    "workflow": "react-ci.yml",
+    "aws_deploy": true
+  },
+  "flutter": {
+    "repository": "ericj706/chagok_flutter",
+    "workflow": "flutter-ci.yml",
+    "aws_deploy": false
+  }
+}
