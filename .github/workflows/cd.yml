@@ -101,6 +101,9 @@ jobs:
       - name: Read last successful deployment
         id: state
         run: python scripts/aws_deploy.py state
+      - name: Verify Amazon Linux EC2 runtime before building
+        if: steps.state.outputs.changed == 'true'
+        run: python scripts/aws_deploy.py preflight
       - name: Exact Spring source
         if: steps.state.outputs.changed == 'true'
         uses: actions/checkout@v7
@@ -154,26 +157,14 @@ jobs:
           npm run lint
           npm test -- --run
           npm run build
-      - name: Resolve CPU dependencies with exact wheel hashes
+      - name: Resolve CPU wheel hashes inside Amazon Linux 2023
         if: steps.state.outputs.changed == 'true'
         run: |
           python -m compileall -q python-source/Controller python-source/Service python-source/AppStart.py
-          python -m pip install --dry-run --ignore-installed --only-binary=:all: \
-            --index-url https://download.pytorch.org/whl/cpu \
-            --report torch-report.json torch torchvision
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          report = json.loads(Path('torch-report.json').read_text())
-          pins = [f"{x['metadata']['name']}=={x['metadata']['version']}"
-                  for x in report['install'] if x['metadata']['name'] in ('torch', 'torchvision')]
-          if len(pins) != 2:
-              raise SystemExit('CPU torch/torchvision versions were not resolved.')
-          Path('cpu-constraints.txt').write_text('\n'.join(pins) + '\n')
-          PY
-          python -m pip install --dry-run --ignore-installed --only-binary=:all: \
-            --extra-index-url https://download.pytorch.org/whl/cpu \
-            -c cpu-constraints.txt -r python-source/requirements.txt --report dependency-report.json
+          docker build -f infra/amazonlinux.Dockerfile -t chagok-al2023 .
+          docker run --rm -v "$PWD:/workspace" -w /workspace chagok-al2023 \
+            python3.12 scripts/resolve_dependencies.py --cpu-torch \
+            --requirements python-source/requirements.txt --output dependency-report.json
       - name: Package immutable release
         if: steps.state.outputs.changed == 'true'
         env:

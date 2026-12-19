@@ -28,17 +28,40 @@ jobs:
       - name: Python and bootstrap syntax
         run: |
           python -m compileall -q scripts tests
-          bash -n infra/bootstrap-ec2.sh
+          bash -n infra/bootstrap-ec2.sh tests/check_amazon_linux.sh
       - name: GitHub Actions workflow validation
         run: |
           docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 \
             -shellcheck= -pyflakes= .github/workflows/ci.yml \
             .github/workflows/cd.yml .github/workflows/integration-latest.yml
 
+  amazon-linux:
+    name: Amazon Linux runtime compatibility
+    # A five-minute source poll does not need to reinstall the operating system packages.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install actual Amazon Linux runtime RPMs
+        run: docker build -f infra/amazonlinux.Dockerfile -t chagok-al2023 .
+      - name: Run deployment regression tests in Amazon Linux
+        run: |
+          docker run --rm -v "$PWD:/workspace:ro" -w /workspace chagok-al2023 \
+            python3.12 -m unittest discover -s tests -v
+      - name: Verify venv, SSL, OpenCV shared libraries, and platform-aware pip report
+        run: |
+          docker run --rm -v "$PWD:/workspace:ro" -w /workspace chagok-al2023 \
+            bash tests/check_amazon_linux.sh
+
   collect:
     name: Collect successful main CI versions
-    needs: check
+    needs: [check, amazon-linux]
     if: >-
+      always() && !cancelled() && needs.check.result == 'success' &&
+      (needs.amazon-linux.result == 'success' || needs.amazon-linux.result == 'skipped') &&
       vars.CD_ENABLED == 'true' && github.ref == 'refs/heads/main' &&
       github.event_name != 'pull_request'
     runs-on: ubuntu-24.04

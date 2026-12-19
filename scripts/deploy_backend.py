@@ -1,4 +1,4 @@
-"""Run as root by SSM on Ubuntu 24.04. No database migrations or data resets."""
+"""Run with Python 3.12 as root by SSM on Amazon Linux 2023. No data resets."""
 from __future__ import annotations
 
 import argparse
@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import signal
 import subprocess
@@ -21,6 +22,24 @@ CURRENT = ROOT / "current"
 PREVIOUS = ROOT / "previous"
 SERVICES = ["chagok-python.service", "chagok-spring.service"]
 RID = re.compile(r"[0-9a-f]{24}")
+
+
+def validate_runtime(dependency_profile=None):
+    release = platform.freedesktop_os_release()
+    if (release.get('ID'), release.get('VERSION_ID'), platform.machine(),
+            sys.version_info[:2]) != ('amzn', '2023', 'x86_64', (3, 12)):
+        raise ValueError('EC2 must use Amazon Linux 2023 x86_64 and Python 3.12.')
+    if dependency_profile is not None:
+        expected = {'system': 'Linux', 'machine': 'x86_64', 'python': '3.12',
+                    'os_id': 'amzn', 'os_version': '2023', 'libc': 'glibc'}
+        if any(dependency_profile.get(key) != value for key, value in expected.items()):
+            raise ValueError('The dependency report was resolved for another platform.')
+        current = platform.libc_ver()
+        build_version = dependency_profile.get('libc_version', '')
+        if not re.fullmatch(r'\d+(\.\d+)+', build_version):
+            raise ValueError('Missing/invalid build glibc version.')
+        if current[0] != 'glibc' or tuple(map(int, current[1].split('.'))) < tuple(map(int, build_version.split('.'))):
+            raise ValueError('EC2 glibc is older than the dependency resolution environment.')
 
 
 def run(*args):
@@ -128,6 +147,7 @@ def activate(bucket, release_id, models_uri, previous_id=''):
     extract(archive, work)
     if identity(work) != release_id:
         raise RuntimeError("Backend manifest mismatch.")
+    validate_runtime(json.loads((work / 'python/dependency-platform.json').read_text(encoding='utf-8')))
 
     # Models are versioned separately and retained with this release for rollback.
     models = work / "models"
@@ -151,7 +171,7 @@ def activate(bucket, release_id, models_uri, previous_id=''):
         model_link.rmdir()
     if not model_link.exists():
         model_link.symlink_to(models / "model", target_is_directory=True)
-    run("python3", "-m", "venv", str(work / "venv"))
+    run("/usr/bin/python3.12", "-m", "venv", str(work / "venv"))
     run(str(work / "venv/bin/python"), "-m", "pip", "install", "--only-binary=:all:",
         "--require-hashes", "--extra-index-url", "https://download.pytorch.org/whl/cpu",
         "-r", str(work / "python/requirements.lock"))
@@ -211,8 +231,7 @@ def main():
         raise SystemExit("Invalid previous release ID.")
     if args.mode == "activate" and not args.models_uri.startswith("s3://"):
         raise SystemExit("A versioned S3 model prefix is required.")
-    if sys.version_info[:2] != (3, 12):
-        raise SystemExit("The EC2 runtime must use Python 3.12 (Ubuntu 24.04).")
+    validate_runtime()
     (ROOT / "releases").mkdir(parents=True, exist_ok=True)
     import fcntl
     with open("/var/lock/chagok-deploy.lock", "w", encoding="ascii") as lock:

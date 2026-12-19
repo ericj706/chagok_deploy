@@ -1,0 +1,15 @@
+# Replace domain and certificate paths before installing in /etc/nginx/conf.d/chagok.conf.
+# A trusted certificate matching the CloudFront origin domain must already exist.
+server {
+    listen 443 ssl;
+    server_name REPLACE_ORIGIN_DOMAIN;
+
+    ssl_certificate /REPLACE_CERTIFICATE_PATH/fullchain.pem;
+    ssl_certificate_key /REPLACE_CERTIFICATE_PATH/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    include /etc/nginx/chagok/backend-location.conf;
+    location / {
+        return 404;
+    }
+}

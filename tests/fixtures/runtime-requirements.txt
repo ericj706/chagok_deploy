@@ -1,0 +1,2 @@
+# Small real dependency to check platform selection and hash-verified installation in CI.
+packaging==24.2

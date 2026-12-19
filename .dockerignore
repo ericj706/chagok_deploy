@@ -1,0 +1,4 @@
+**
+!infra/
+!infra/bootstrap-ec2.sh
+!infra/amazonlinux.Dockerfile

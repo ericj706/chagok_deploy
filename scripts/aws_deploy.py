@@ -88,15 +88,49 @@ def wait_command(command_id, timeout=2000):
     raise RuntimeError("Timed out waiting for SSM; cancellation was requested.")
 
 
+def send_commands(commands, comment, timeout=1800):
+    payload = {
+        'DocumentName': 'AWS-RunShellScript',
+        'InstanceIds': [os.environ['EC2_INSTANCE_ID']],
+        'TimeoutSeconds': timeout,
+        'Parameters': {'commands': commands, 'executionTimeout': [str(timeout)]},
+        'Comment': comment,
+    }
+    Path('ssm-command.json').write_text(json.dumps(payload), encoding='utf-8')
+    command_id = json.loads(aws('ssm', 'send-command', '--cli-input-json',
+                                'file://ssm-command.json'))['Command']['CommandId']
+    print('SSM command:', command_id)
+    wait_command(command_id, timeout=timeout + 200)
+
+
+def preflight():
+    # Fail before builds/uploads if the host was not bootstrapped for this runtime.
+    code = """import pathlib, platform, re, subprocess, sys
+os_release = platform.freedesktop_os_release()
+assert (os_release.get('ID'), os_release.get('VERSION_ID'), platform.machine()) == ('amzn', '2023', 'x86_64'), 'Expected Amazon Linux 2023 x86_64'
+assert sys.version_info[:2] == (3, 12), 'Expected Python 3.12'
+java = subprocess.check_output(['/opt/chagok/runtime/java/bin/java', '-version'], stderr=subprocess.STDOUT, text=True)
+assert re.search(r'version "21[.]', java), 'Expected Java 21 at the managed runtime path'
+for name in ('spring', 'python'):
+    file = pathlib.Path('/etc/chagok') / (name + '.env')
+    assert file.is_file(), 'Missing private environment file: ' + name
+    assert 'REPLACE_' not in file.read_text(), 'Fill private environment placeholders: ' + name
+print('Amazon Linux 2023 x86_64 / Python 3.12 / private environment files verified')
+"""
+    commands = ['set -eu', shlex.join(['/usr/bin/python3.12', '-c', code]),
+                '/opt/chagok/runtime/java/bin/java -version',
+                'systemctl cat chagok-python.service chagok-spring.service > /dev/null']
+    send_commands(commands, 'CHAGOK Amazon Linux host readiness preflight', timeout=120)
+
+
 def backend(mode):
     bucket, rid = os.environ["DEPLOY_BUCKET"], os.environ["RELEASE_ID"]
-    instance = os.environ["EC2_INSTANCE_ID"]
     prefix = f"s3://{bucket}/releases/{rid}"
     script = f"/opt/chagok/incoming/{rid}/deploy_backend.py"
     digest = Path("deployer.sha256").read_text(encoding="ascii").strip()
     old = json.loads(STATE.read_text(encoding="utf-8"))
     argv = [
-        "python3", script, mode, "--bucket", bucket, "--release-id", rid,
+        "/usr/bin/python3.12", script, mode, "--bucket", bucket, "--release-id", rid,
         "--models-uri", os.environ["MODELS_S3_URI"],
         "--previous-id", old.get("release_id", ""),
     ]
@@ -110,20 +144,10 @@ def backend(mode):
         "mkdir -p " + shlex.quote(str(Path(script).parent)),
         "chmod 700 " + shlex.quote(str(Path(script).parent)),
         shlex.join(["aws", "s3", "cp", prefix + "/deploy_backend.py", script, "--only-show-errors"]),
-        shlex.join(["python3", "-c", checker]),
+        shlex.join(["/usr/bin/python3.12", "-c", checker]),
         shlex.join(argv),
     ]
-    payload = {
-        "DocumentName": "AWS-RunShellScript",
-        "InstanceIds": [instance],
-        "TimeoutSeconds": 1800,
-        "Parameters": {"commands": commands, "executionTimeout": ["1800"]},
-        "Comment": f"CHAGOK {mode} {rid}",
-    }
-    Path("ssm-command.json").write_text(json.dumps(payload), encoding="utf-8")
-    command_id = json.loads(aws("ssm", "send-command", "--cli-input-json", "file://ssm-command.json"))["Command"]["CommandId"]
-    print(f"SSM command: {command_id}")
-    wait_command(command_id)
+    send_commands(commands, f'CHAGOK {mode} {rid}')
 
 
 def publish_web(release_id):
@@ -203,7 +227,7 @@ def rollback():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["state", "stage", "backend", "web", "verify", "rollback"])
+    parser.add_argument("command", choices=["state", "preflight", "stage", "backend", "web", "verify", "rollback"])
     args = parser.parse_args()
     if args.command == "backend":
         backend("activate")

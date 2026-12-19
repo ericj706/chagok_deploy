@@ -2,7 +2,7 @@
 
 각 소스 저장소의 CI가 성공한 **현재 main 커밋**을 모아 통합 검사한 뒤 AWS에 배포합니다. 소스 저장소와 SHA를 매번 입력할 필요가 없습니다. AWS 리소스는 이 저장소에서 생성하지 않습니다.
 
-현재 AWS는 준비 전이며, `CD_ENABLED`를 설정하지 않으면 자동 CD는 실행되지 않습니다. AWS 준비 전 수동 CD를 실행하면 필요한 설정 목록을 출력하고 AWS 접근 전에 중단됩니다.
+현재 배포 대상은 **Amazon Linux 2023 / x86_64 EC2**입니다. [EC2 설정부터 자동 배포까지 단계별 실행 안내](docs/amazon-linux-setup.md)를 먼저 따라 진행합니다. `CD_ENABLED`를 설정하지 않으면 자동 CD는 실행되지 않으며, 필요한 AWS 설정이 없으면 접근 전에 중단됩니다.
 
 ```mermaid
 flowchart LR
@@ -30,7 +30,9 @@ flowchart LR
 | [scripts/release.py](scripts/release.py) | 최신 main 및 성공한 push CI 확인, 배포 버전 계산, CD 자동 요청 |
 | [scripts/aws_deploy.py](scripts/aws_deploy.py) | S3 업로드·SSM 호출·CloudFront 갱신·외부 검사·복구 |
 | [scripts/deploy_backend.py](scripts/deploy_backend.py) | EC2의 버전 전환·모델 준비 확인·이전 버전 복구 |
-| [infra/](infra/) | EC2 초기 설정, systemd, NGINX, 환경 변수 예시 |
+| [infra/](infra/) | Amazon Linux 초기 설정, systemd, NGINX, 환경 변수 예시 |
+| [scripts/resolve_dependencies.py](scripts/resolve_dependencies.py) | Amazon Linux 안에서 CPU wheel 버전·해시·플랫폼 선택 |
+| [docs/amazon-linux-setup.md](docs/amazon-linux-setup.md) | 현재 EC2에서 자동 배포까지 실행 순서 |
 | [tests/](tests/) | 잘못된 버전 배포 차단·무결성·실패 처리 회귀 테스트 |
 
 ## 1. 기존 소스 CI 연결
@@ -66,7 +68,7 @@ Flutter는 모바일 클라이언트이므로 소스 버전은 기록하되 EC2�
 
 | 리소스 | 준비 내용 |
 |---|---|
-| EC2 | Ubuntu 24.04 **x86_64**, Java 21, Python 3.12, 충분한 CPU·RAM·디스크, SSM Agent online |
+| EC2 | Amazon Linux 2023 **x86_64**, Corretto Java 21, Python 3.12, 충분한 CPU·RAM·디스크, SSM Agent online |
 | RDS PostgreSQL | 운영 스키마·초기 관리자 준비, EC2에서만 DB 포트 접근 |
 | 배포 S3 | 비공개 버킷. 버전별 JAR·Python·React 사본 및 현재 성공 버전 보관 |
 | React S3 | 위 버킷과 별도. 비공개 REST origin과 CloudFront OAC 연결 |
@@ -96,7 +98,7 @@ NGINX는 `/backend/login_admin`을 Spring의 `/login_admin`으로 전달합니�
 - OIDC 신뢰 조건은 **ericj706/chagok_deploy의 deploy 브랜치만** 허용합니다. 일반적인 subject 형식은 `repo:ericj706/chagok_deploy:ref:refs/heads/deploy`입니다. GitHub의 immutable subject 형식이 적용되는 저장소는 실제 subject의 ID 형식에 맞춰야 합니다. 계정 전체나 모든 브랜치에 wildcard를 열지 않습니다.
 - 이 워크플로는 GitHub Environment를 지정하지 않습니다. Environment를 추가하면 OIDC subject도 환경 형식에 맞게 바꿔야 합니다.
 - 역할의 최대 세션 시간은 **7200초 이상**으로 설정합니다. 워크플로는 2시간의 임시 자격 증명을 요청합니다.
-- 배포 역할: 배포·웹 S3 버킷의 ListBucket/GetObject/PutObject, 지정 CloudFront distribution의 CreateInvalidation/GetInvalidation, 지정 EC2와 `AWS-RunShellScript` document의 ssm:SendCommand, ssm:GetCommandInvocation/CancelCommand 권한이 필요합니다. 후자의 상태 조회/취소는 AWS의 지원 범위에 따라 `Resource: "*"`를 사용합니다.
+- 배포 역할: 배포·웹 S3 버킷의 ListBucket/GetObject/PutObject, S3 간 기본 복사용 GetObjectTagging/PutObjectTagging, 지정 CloudFront distribution의 CreateInvalidation/GetInvalidation, 지정 EC2와 `AWS-RunShellScript` document의 ssm:SendCommand, ssm:GetCommandInvocation/CancelCommand 권한이 필요합니다. 후자의 상태 조회/취소는 AWS의 지원 범위에 따라 `Resource: "*"`를 사용합니다.
 - EC2 인스턴스 역할: `AmazonSSMManagedInstanceCore`와 배포·모델 S3 prefix의 ListBucket/GetObject 권한을 연결합니다. 앱의 고객 파일 업로드용 S3 권한은 별도로 최소 범위로 연결합니다.
 - S3에 SSE-KMS를 사용하면 각 역할에 해당 KMS 키 권한도 추가합니다.
 
@@ -104,7 +106,7 @@ NGINX는 `/backend/login_admin`을 Spring의 `/login_admin`으로 전달합니�
 
 ## 4. EC2 1회 초기 설정
 
-SSM 연결과 인스턴스 역할을 먼저 확인하고 [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)를 설치합니다. EC2에서 이 저장소를 가져온 다음 실행합니다.
+SSM 인스턴스 역할을 연결하고 EC2에서 deploy 브랜치를 가져온 다음 실행합니다. bootstrap은 `dnf`로 Corretto 21·Python 3.12·AWS CLI v2·SSM Agent·NGINX를 설치합니다. 자세한 명령과 콘솔 설정은 [Amazon Linux 실행 안내](docs/amazon-linux-setup.md)에 있습니다.
 
 ```bash
 sudo bash infra/bootstrap-ec2.sh
@@ -112,9 +114,9 @@ sudoedit /etc/chagok/spring.env
 sudoedit /etc/chagok/python.env
 ```
 
-스크립트는 Java·Python venv·NGINX 패키지, `chagok` 실행 사용자, systemd 서비스를 준비합니다. 실제 비밀값은 EC2의 root 전용 환경 파일에 작성합니다. `.env.example`은 예시이며 `REPLACE_` 값이 남아 있으면 배포를 중단합니다. 기존 환경 파일은 보존합니다. EC2는 의존성 설치·토크나이저 다운로드를 위한 외부 HTTPS 접근이 필요합니다.
+스크립트는 Java·Python venv·NGINX 패키지, `chagok` 실행 사용자, systemd 서비스를 준비합니다. Amazon Linux 기본 `python3`(3.9)는 변경하지 않으며 SSM/venv 생성에 `python3.12`를 명시합니다. Spring은 `/opt/chagok/runtime/java/bin/java`로 Java 21을 사용합니다. 현재 단계에는 JAR가 없어도 됩니다. 실제 비밀값은 EC2의 root 전용 환경 파일에 작성합니다. `.env.example`은 예시이며 `REPLACE_` 값이 남아 있으면 배포를 중단합니다. 기존 환경 파일은 보존합니다. EC2는 의존성 설치·토크나이저 다운로드를 위한 외부 HTTPS 접근이 필요합니다.
 
-Spring은 운영 RDS 주소·계정·비밀번호, JWT 비밀키를 설정해야 합니다. HTTPS 관리자 로그인용 `AUTH_COOKIE_SECURE=true`, 배포용 `APP_CORS_ALLOW_LOCALHOST=false`도 예시에 포함했습니다. Flutter Web을 별도 도메인에서 운영한다면 Spring의 해당 CORS 허용 출처를 별도로 추가해야 합니다.
+Spring은 운영 RDS 주소·계정·비밀번호, JWT 비밀키를 설정해야 합니다. HTTPS 관리자 로그인용 `AUTH_COOKIE_SECURE=true`, 배포용 `APP_CORS_ALLOW_LOCALHOST=false`, 실제 웹 주소용 `APP_CORS_ALLOWED_ORIGIN`도 예시에 포함했습니다. Flutter Web을 별도 도메인에서 운영한다면 Spring의 해당 CORS 허용 출처를 별도로 추가해야 합니다.
 
 운영 실행에는 `ddl-auto=validate`, `sql.init.mode=never`를 강제합니다. **테이블 생성이나 샘플 SQL 실행은 하지 않습니다.** 배포 전 운영 스키마를 적용하고, 이후 스키마 변경은 별도 마이그레이션으로 관리합니다. DB 변경은 이 파이프라인의 자동 롤백 대상이 아닙니다.
 
@@ -136,11 +138,11 @@ chagokdata/results/현승/onnx/
   ocr_chars.json
 ```
 
-`model.onnx`와 `model.onnx.data`는 현재 통합 AppStart가 챗봇 임베딩 모델도 import하기 때문에 필요합니다. 모델을 교체할 때는 기존 prefix를 덮어쓰지 말고 새 버전 경로를 만듭니다. 이전 배포는 자기 모델 사본을 유지합니다. Python 의존성은 CD에서 Linux/Python 3.12 CPU wheel을 해시와 버전으로 고정해 번들에 넣고, EC2에서 동일 wheel 해시를 검사하며 설치합니다. 새 소스 릴리스가 새 의존성을 선택할 수 있으므로 장기적으로 소스 저장소 자체의 lock 파일도 관리하는 것이 좋습니다.
+`model.onnx`와 `model.onnx.data`는 현재 통합 AppStart가 챗봇 임베딩 모델도 import하기 때문에 필요합니다. 모델을 교체할 때는 기존 prefix를 덮어쓰지 말고 새 버전 경로를 만듭니다. 이전 배포는 자기 모델 사본을 유지합니다. Python 의존성은 CD의 공식 Amazon Linux 2023 컨테이너에서 Python 3.12 CPU wheel을 해시와 버전으로 고정해 번들에 넣습니다. Ubuntu runner에서 선택한 glibc 의존 wheel을 그대로 보내지 않습니다. 번들에 OS·CPU·Python·glibc 정보를 함께 넣고 EC2에서 플랫폼과 wheel 해시를 검사하며 설치합니다. Docker는 CI/CD 검사에 사용하며 EC2에 설치할 필요는 없습니다. 새 소스 릴리스가 새 의존성을 선택할 수 있으므로 장기적으로 소스 저장소 자체의 lock 파일도 관리하는 것이 좋습니다.
 
 **작성 시점의 소스에서 발견한 배포 전 해결 사항:**
 
-- `Service/chatbot_service.py`는 import 단계에서 임베딩 모델, Gemini 클라이언트, 로컬 PostgreSQL 연결을 초기화합니다. DB 설정이 `127.0.0.1`로 코드에 고정되어 있어 현재 상태로는 RDS 환경 변수만 넣어도 전환되지 않습니다. Python 담당자가 DB 주소·자격 증명을 환경 설정으로 분리하고 pgvector·챗봇 스키마를 준비해야 합니다. 선택 기능이라면 초기화를 지연하거나 명시적으로 비활성화할 수 있게 하는 방법도 있습니다.
+- 최신 `Service/chatbot_service.py`는 `CHATBOT_DB_HOST/PORT/NAME/USER/PASSWORD` 환경 변수를 읽습니다. 예시 파일에 추가했으므로 실제 RDS 값과 pgvector·챗봇 스키마를 준비합니다. import 단계에서 임베딩 모델, Gemini 클라이언트와 DB 연결을 초기화하는 구조는 남아 있어 모델·키·DB 모두 준비되어야 시작할 수 있습니다.
 - Python 기본 CI는 3.11인데 새 챗봇에 3.12 문법이 있어 검사 환경을 맞출 필요가 있습니다. 이 배포 런타임과 컨트롤러 테스트는 3.12입니다. CI가 실패한 main은 자동 수집 단계에서 차단됩니다.
 - 현재 공유 통합 CI는 Spring–DB 경로 검사입니다. **번호판 인식 정확도나 전체 React→Spring→Python 영상 기능 검증이 끝났다는 의미는 아닙니다.** 실모델 `/plate/health` 확인은 EC2 배포 후 준비 상태 검사에 포함됩니다. 대표 영상의 정답 비교 테스트는 별도로 추가해야 합니다.
 
@@ -177,6 +179,7 @@ Actions의 GITHUB_TOKEN 권한은 수집 job에 `actions: write`, 배포 job에 
 
 ## 8. 성공 판단과 실패 복구
 
+- 빌드 전 SSM으로 Amazon Linux 2023/x86_64/Python 3.12·Java 21·비밀 환경 파일 준비를 확인합니다.
 - EC2는 버전별 디렉터리에 JAR·Python venv·모델을 설치하고 `/opt/chagok/current` 심볼릭 링크를 전환합니다. 기존 관리 버전은 `/opt/chagok/previous`로 남깁니다.
 - `/plate/health`가 실 ONNX 모델 준비를 반환하고 Spring `/auth/user`가 익명 요청에 정상 JSON 401/403을 반환해야 준비 완료입니다.
 - React는 해시된 assets를 먼저, index.html을 마지막에 올립니다. 이전 assets는 열린 탭과 롤백을 위해 남깁니다. CloudFront 무효화 완료를 기다립니다.
@@ -194,6 +197,8 @@ Actions의 GITHUB_TOKEN 권한은 수집 job에 `actions: write`, 배포 job에 
 
 ```bash
 python -m unittest discover -s tests -v
-bash -n infra/bootstrap-ec2.sh
+bash -n infra/bootstrap-ec2.sh tests/check_amazon_linux.sh
 actionlint -shellcheck= -pyflakes= .github/workflows/*.yml
 ```
+
+Amazon Linux 검증은 `ci.yml`의 별도 job에서 실제 RPM 설치, 같은 OS에서 회귀 테스트, venv/SSL/공유 라이브러리, 작은 의존성의 해시 고정 설치를 검사합니다.

@@ -12,5 +12,6 @@ current-release.json
 ssm-command.json
 deployer.sha256
 cpu-constraints.txt
+dependency-platform.json
 bundle-uploaded
 web-started
