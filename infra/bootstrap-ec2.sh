@@ -2,8 +2,8 @@
 # One-time host setup for Amazon Linux 2023 x86_64. Never replaces the system Python.
 set -euo pipefail
 mode="${1:-host}"
-if [[ "$mode" != host && "$mode" != --packages-only ]]; then
-  echo 'Usage: sudo bash infra/bootstrap-ec2.sh [--packages-only]' >&2
+if [[ "$mode" != host && "$mode" != --packages-only && "$mode" != --spring-only ]]; then
+  echo 'Usage: sudo bash infra/bootstrap-ec2.sh [--packages-only|--spring-only]' >&2
   exit 1
 fi
 if [[ "$EUID" -ne 0 ]]; then
@@ -17,8 +17,13 @@ if [[ "$ID" != amzn || "$VERSION_ID" != 2023 || "$(uname -m)" != x86_64 ]]; then
   exit 1
 fi
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-if ! dnf install -y java-21-amazon-corretto-devel python3.12 python3.12-pip \
-  nginx git awscli-2 ca-certificates mesa-libGL glib2 shadow-utils; then
+packages=(java-21-amazon-corretto-devel python3.12 nginx git awscli-2 ca-certificates shadow-utils)
+if [[ "$mode" == --spring-only ]]; then
+  packages+=(postgresql15)
+else
+  packages+=(python3.12-pip mesa-libGL glib2)
+fi
+if ! dnf install -y "${packages[@]}"; then
   echo 'Package installation failed. Check the DNF error above.' >&2
   echo 'Older AMIs may need a repository upgrade; see docs/amazon-linux-setup.md.' >&2
   exit 1
@@ -50,15 +55,41 @@ install -d -m 755 /etc/nginx/chagok
 if [[ ! -e /etc/nginx/chagok/backend-location.conf ]]; then
   install -m 644 "$root/infra/nginx-backend.conf" /etc/nginx/chagok/backend-location.conf
 fi
-for name in spring python; do
+services=(spring)
+if [[ "$mode" != --spring-only ]]; then
+  services+=(python)
+fi
+for name in "${services[@]}"; do
   if [[ ! -e "/etc/chagok/$name.env" ]]; then
     install -m 600 "$root/infra/$name.env.example" "/etc/chagok/$name.env"
   fi
   install -m 644 "$root/infra/systemd/chagok-$name.service" "/etc/systemd/system/chagok-$name.service"
 done
 systemctl daemon-reload
-systemctl enable chagok-spring.service chagok-python.service
+for name in "${services[@]}"; do
+  systemctl enable "chagok-$name.service"
+done
 systemctl enable --now amazon-ssm-agent.service nginx.service
+if [[ "$mode" == --spring-only ]]; then
+  # Public CA bundle, readable by the Spring service; no database credentials here.
+  /usr/bin/python3.12 - <<'PY'
+from pathlib import Path
+from urllib.request import urlopen
+import os
+destination = Path('/etc/pki/tls/certs/chagok-rds-ca.pem')
+with urlopen('https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem', timeout=60) as response:
+    certificate = response.read()
+if b'-----BEGIN CERTIFICATE-----' not in certificate:
+    raise RuntimeError('The RDS trust store did not return a PEM certificate bundle.')
+temporary = destination.with_suffix('.tmp')
+temporary.write_bytes(certificate)
+os.chmod(temporary, 0o644)
+temporary.replace(destination)
+PY
+  echo 'Spring-only host ready. Next: sudo /usr/bin/python3.12 scripts/setup_spring_database.py configure'
+  echo 'Python is installed only as the SSM/provisioning utility; no AI dependencies or models are installed.'
+  exit 0
+fi
 echo 'Fill /etc/chagok/{spring,python}.env privately; existing files were preserved.'
 echo 'Configure the instance IAM role, RDS/models, and the NGINX HTTPS origin.'
 echo 'Spring/Python will start after the first SSM deployment; no JAR is required here.'

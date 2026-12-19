@@ -112,12 +112,30 @@ def resolve_web(component='all', repository='', ref=''):
     return {'react': {'repository': repo, 'sha': head}}, {'react': run}
 
 
+def resolve_spring(component='all', repository='', ref=''):
+    if component not in ('all', 'spring'):
+        raise ValueError('Spring deployment accepts source_component=all or spring.')
+    if component == 'all' and (repository or ref):
+        raise ValueError('Leave repository/ref empty when source_component=all.')
+    repo = CONFIG['spring']['repository'] if component == 'all' else repository
+    if repo not in accepted_repositories('spring'):
+        raise ValueError('Spring repository is not allowed.')
+    head = api(f'repos/{repo}/commits/main')['sha']
+    if not isinstance(head, str) or not SHA.fullmatch(head):
+        raise ValueError('Invalid Spring main SHA.')
+    if component == 'spring' and ref != head:
+        raise ValueError('Only the current Spring main SHA may deploy.')
+    run = green_run('spring', repo, head)
+    return {'spring': {'repository': repo, 'sha': head}}, {'spring': run}
+
+
 def release_id(manifest, config_sha, models_uri, revision="1", scope='all'):
-    names = ['react'] if scope == 'web' else [name for name in CONFIG if CONFIG[name]['aws_deploy']]
+    names = ({'web': ['react'], 'spring': ['spring']}.get(scope)
+             or [name for name in CONFIG if CONFIG[name]['aws_deploy']])
     payload = {
         "sources": {name: manifest[name] for name in names},
         "deployment_config": config_sha,
-        "models_uri": '' if scope == 'web' else models_uri,
+        "models_uri": models_uri if scope == 'all' else '',
         "revision": revision,
         "deployment_scope": scope,
     }
@@ -143,22 +161,25 @@ def summary(text):
 
 
 def preflight(scope='all'):
-    if scope not in ('all', 'web'):
-        raise ValueError('deployment_scope must be all or web.')
-    required = ["AWS_REGION", "DEPLOY_BUCKET", "WEB_BUCKET",
-                "CLOUDFRONT_DISTRIBUTION_ID", "PUBLIC_BASE_URL"]
+    if scope not in ('all', 'web', 'spring'):
+        raise ValueError('deployment_scope must be all, web or spring.')
+    required = ['AWS_REGION', 'DEPLOY_BUCKET', 'PUBLIC_BASE_URL']
+    if scope != 'spring':
+        required += ['WEB_BUCKET', 'CLOUDFRONT_DISTRIBUTION_ID']
+    if scope in ('all', 'spring'):
+        required += ['EC2_INSTANCE_ID']
     if scope == 'all':
-        required += ['EC2_INSTANCE_ID', 'MODELS_S3_URI']
+        required += ['MODELS_S3_URI']
     missing = [name for name in required if not os.environ.get(name)]
     if missing:
         raise ValueError("Set repository Actions Variables: " + ", ".join(missing))
     bucket = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
-    for name in ("DEPLOY_BUCKET", "WEB_BUCKET"):
+    for name in (['DEPLOY_BUCKET'] if scope == 'spring' else ['DEPLOY_BUCKET', 'WEB_BUCKET']):
         if not bucket.fullmatch(os.environ[name]):
             raise ValueError(f"Invalid {name}.")
-    if os.environ["DEPLOY_BUCKET"] == os.environ["WEB_BUCKET"]:
+    if scope != 'spring' and os.environ['DEPLOY_BUCKET'] == os.environ['WEB_BUCKET']:
         raise ValueError("DEPLOY_BUCKET and WEB_BUCKET must be different.")
-    if scope == 'all' and not re.fullmatch(r"i-[0-9a-f]{8,17}", os.environ["EC2_INSTANCE_ID"]):
+    if scope in ('all', 'spring') and not re.fullmatch(r"i-[0-9a-f]{8,17}", os.environ["EC2_INSTANCE_ID"]):
         raise ValueError("Invalid EC2_INSTANCE_ID.")
     if not os.environ["PUBLIC_BASE_URL"].startswith("https://"):
         raise ValueError("PUBLIC_BASE_URL must be an HTTPS CloudFront/custom-domain URL.")
@@ -174,7 +195,12 @@ def plan():
         os.environ.get("SOURCE_REPOSITORY", ""),
         os.environ.get("SOURCE_REF", ""),
     )
-    manifest, runs = resolve_web(*arguments) if scope == 'web' else resolve(*arguments, require_ci=True)
+    if scope == 'web':
+        manifest, runs = resolve_web(*arguments)
+    elif scope == 'spring':
+        manifest, runs = resolve_spring(*arguments)
+    else:
+        manifest, runs = resolve(*arguments, require_ci=True)
     rid = release_id(manifest, os.environ["GITHUB_SHA"], os.environ.get("MODELS_S3_URI", ''),
                      os.environ.get("DEPLOY_CONFIG_VERSION") or "1", scope=scope)
     Path("release.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -206,8 +232,9 @@ def collect():
         summary("A deployment is already queued/running; the next scheduled check will retry.")
         return
     successes = [run for run in history if run.get("conclusion") == "success"]
-    # A manual web-only preview must not suppress a later complete deployment.
-    successes = [run for run in successes if run.get('display_title') != 'CHAGOK web deployment']
+    # Partial deployments must not suppress a later complete deployment.
+    successes = [run for run in successes if run.get('display_title') not in
+                 ('CHAGOK web deployment', 'CHAGOK spring deployment')]
     latest_ci = max(run["updated_at"] for run in runs.values())
     if successes:
         last = max(successes, key=lambda run: run["updated_at"])
@@ -234,4 +261,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

@@ -4,6 +4,8 @@
 
 이 문서는 전체 배포(`deployment_scope=all`) 안내입니다. **모델·EC2 준비를 뒤로 미루고 React 화면부터 올리려면 [웹 우선 배포 안내](web-first-deploy.md)를 먼저 진행합니다.** 웹 우선 배포는 `MODELS_S3_URI`가 필요하지 않으며 이 문서의 EC2 준비 단계를 실행하지 않습니다.
 
+React를 이미 배포했고 모델 없이 로그인부터 사용하려면 [Spring·RDS 우선 배포 안내](spring-first-deploy.md)를 진행합니다. Spring 단독 모드는 별도 `--spring-only` bootstrap과 최초 DB·관리자 등록 명령을 제공하며, `python.env`·모델을 요구하지 않습니다.
+
 아직 실제 AWS 계정/인스턴스에 접속해 배포를 실행한 상태는 아닙니다. 아래 순서로 설정하고 첫 CD를 수동 검증한 뒤 자동 수집을 활성화합니다. GitHub에서 저장소를 clone하는 것만으로 자동 배포가 연결되지는 않습니다.
 
 | 단계 | 작업 위치 | 완료 조건 |

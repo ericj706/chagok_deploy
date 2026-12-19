@@ -68,7 +68,7 @@ def state():
     summary("New release required." if changed else "This exact source/config/model version is already deployed.")
 
 
-def stage():
+def stage(include_web=True):
     bucket, rid = os.environ["DEPLOY_BUCKET"], os.environ["RELEASE_ID"]
     script = Path("scripts/deploy_backend.py")
     digest = hashlib.sha256(script.read_bytes()).hexdigest()
@@ -77,7 +77,8 @@ def stage():
     for filename in ("backend.tar.gz", "backend.tar.gz.sha256", "release.json"):
         aws("s3", "cp", "artifacts/" + filename, prefix + "/" + filename, "--only-show-errors")
     aws("s3", "cp", str(script), prefix + "/deploy_backend.py", "--only-show-errors")
-    aws("s3", "sync", "artifacts/web", prefix + "/web/", "--only-show-errors")
+    if include_web:
+        aws("s3", "sync", "artifacts/web", prefix + "/web/", "--only-show-errors")
     Path("bundle-uploaded").touch()
 
 
@@ -143,7 +144,7 @@ print('Amazon Linux 2023 x86_64 / Python 3.12 / private environment files verifi
     send_commands(commands, 'CHAGOK Amazon Linux host readiness preflight', timeout=120)
 
 
-def backend(mode):
+def backend(mode, scope='all'):
     bucket, rid = os.environ["DEPLOY_BUCKET"], os.environ["RELEASE_ID"]
     prefix = f"s3://{bucket}/releases/{rid}"
     script = f"/opt/chagok/incoming/{rid}/deploy_backend.py"
@@ -151,9 +152,11 @@ def backend(mode):
     old = json.loads(STATE.read_text(encoding="utf-8"))
     argv = [
         "/usr/bin/python3.12", script, mode, "--bucket", bucket, "--release-id", rid,
-        "--models-uri", os.environ["MODELS_S3_URI"],
+        "--models-uri", os.environ['MODELS_S3_URI'] if scope == 'all' else '',
         "--previous-id", old.get("release_id", ""),
     ]
+    if scope != 'all':
+        argv += ['--scope', scope]
     checker = (
         "import hashlib,pathlib; "
         f"assert hashlib.sha256(pathlib.Path({script!r}).read_bytes()).hexdigest()=={digest!r}"
@@ -260,4 +263,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

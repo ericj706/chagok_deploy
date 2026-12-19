@@ -115,4 +115,6 @@ Secrets에 이미 등록한 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`는 그�
 
 ## 7. 전체 자동 배포는 이후 활성화
 
+모델을 준비하기 전에 로그인부터 사용하려면 [Spring·RDS 우선 배포 안내](spring-first-deploy.md)에 따라 `deployment_scope=spring`을 실행합니다. 기존 Web 버킷의 React 파일은 유지하고 EC2 백엔드만 추가합니다.
+
 자동 수집은 기존대로 **전체 배포(`all`)**를 요청하므로 지금은 `CD_ENABLED=false`를 유지합니다. 모델·RDS·EC2 환경 파일과 백엔드 origin 준비를 끝낸 뒤 [Amazon Linux 전체 배포 안내](amazon-linux-setup.md)에 따라 `deployment_scope=all`을 한 번 실행하고 자동화를 활성화합니다.

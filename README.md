@@ -6,6 +6,8 @@
 
 **모델 준비를 미루고 React 화면부터 배포하려면 [새 Web 버킷 연결 및 웹 우선 배포 안내](docs/web-first-deploy.md)를 따릅니다.** 같은 CD에서 `deployment_scope=web`을 선택하면 React의 성공한 현재 main CI만 확인하고 S3·CloudFront에 화면을 배포합니다. EC2·모델·Spring–DB 통합 검사는 실행하지 않습니다. `deployment_scope=all`은 기존 전체 배포이며 자동 수집도 전체 배포를 요청합니다. 웹부터 준비하는 동안에는 `CD_ENABLED=false`를 유지합니다.
 
+**그다음 모델 없이 로그인부터 사용하려면 [Spring·RDS 우선 배포 안내](docs/spring-first-deploy.md)를 진행합니다.** `deployment_scope=spring`은 Spring의 성공한 현재 main CI만 선택해 JAR를 EC2에 배포합니다. 최초 DB·관리자 등록과 운영 환경 설정 명령을 제공하며, React·Python·모델은 배포하지 않습니다. 별도 도메인이 없는 초기 시연용 HTTP 원본 설정과 운영용 HTTPS 전환을 구분해 안내합니다.
+
 ```mermaid
 flowchart LR
   S[각 소스 저장소 main push] --> C[소스 CI와 재사용 통합 CI]
@@ -32,11 +34,15 @@ flowchart LR
 | [scripts/release.py](scripts/release.py) | 최신 main 및 성공한 push CI 확인, 배포 버전 계산, CD 자동 요청 |
 | [scripts/aws_deploy.py](scripts/aws_deploy.py) | S3 업로드·SSM 호출·CloudFront 갱신·외부 검사·복구 |
 | [scripts/deploy_web.py](scripts/deploy_web.py) | 모델·EC2 없이 React만 배포하고 별도의 웹 성공 버전 기록 |
+| [scripts/deploy_spring.py](scripts/deploy_spring.py) | Spring 단독 SSM 배포·공개 API 확인·이전 Spring 버전 복구 |
+| [scripts/package_spring.py](scripts/package_spring.py) | AI 모델·Python·React 없이 실행 JAR만 패키징 |
+| [scripts/setup_spring_database.py](scripts/setup_spring_database.py) | EC2에서 비밀 환경값·최초 DB·관리자 등록·DDL 모드 설정 |
 | [scripts/deploy_backend.py](scripts/deploy_backend.py) | EC2의 버전 전환·모델 준비 확인·이전 버전 복구 |
 | [infra/](infra/) | Amazon Linux 초기 설정, systemd, NGINX, 환경 변수 예시 |
 | [scripts/resolve_dependencies.py](scripts/resolve_dependencies.py) | Amazon Linux 안에서 CPU wheel 버전·해시·플랫폼 선택 |
 | [docs/amazon-linux-setup.md](docs/amazon-linux-setup.md) | 현재 EC2에서 자동 배포까지 실행 순서 |
 | [docs/web-first-deploy.md](docs/web-first-deploy.md) | 새 비공개 Web S3·기존 CloudFront 연결 및 React 우선 배포 |
+| [docs/spring-first-deploy.md](docs/spring-first-deploy.md) | EC2·RDS 연결부터 모델 없는 관리자 로그인까지 실행 순서 |
 | [tests/](tests/) | 잘못된 버전 배포 차단·무결성·실패 처리 회귀 테스트 |
 
 ## 1. 기존 소스 CI 연결
@@ -71,6 +77,8 @@ Flutter는 모바일 클라이언트이므로 소스 버전은 기록하되 EC2�
 ## 2. AWS에서 먼저 준비할 것
 
 아래 목록은 **전체 배포(`all`)** 기준입니다. 웹 우선 배포(`web`)에는 Web S3·Deploy S3·CloudFront·배포 사용자 권한만 준비하면 됩니다. EC2와 모델은 이후 전체 배포 때 준비합니다.
+
+초기 Spring 단독 배포(`spring`)에는 EC2·RDS·Deploy S3와 기존 CloudFront API 동작을 준비합니다. `sudo bash infra/bootstrap-ec2.sh --spring-only`로 Java 21·배포용 Python 3.12 도구·PostgreSQL 클라이언트와 Spring 서비스만 준비할 수 있습니다. AI 서버·모델·Redis는 로그인에 필요하지 않습니다.
 
 | 리소스 | 준비 내용 |
 |---|---|
@@ -127,6 +135,8 @@ Spring은 운영 RDS 주소·계정·비밀번호, JWT 비밀키를 설정해야
 
 운영 실행에는 `ddl-auto=validate`, `sql.init.mode=never`를 강제합니다. **테이블 생성이나 샘플 SQL 실행은 하지 않습니다.** 배포 전 운영 스키마를 적용하고, 이후 스키마 변경은 별도 마이그레이션으로 관리합니다. DB 변경은 이 파이프라인의 자동 롤백 대상이 아닙니다.
 
+예외는 모델 준비 전 **최초 Spring 단독 설치**입니다. 이때만 환경 파일의 `SPRING_JPA_HIBERNATE_DDL_AUTO=update`로 새 테이블을 만들 수 있습니다. 최초 관리자 등록 후 `setup_spring_database.py lock-schema`와 서비스 재시작으로 `validate`로 고정합니다. `create`·`create-drop`은 단독 배포에서도 차단하고, 전체 배포는 `validate`만 허용합니다. 샘플 SQL은 항상 자동 실행하지 않습니다.
+
 ## 5. AI 모델과 현재 소스의 준비 사항
 
 모델 S3 prefix 아래 파일 구조는 다음과 같습니다. 경로의 대소문자와 한글 이름을 유지합니다.
@@ -158,6 +168,8 @@ chagokdata/results/현승/onnx/
 `chagok_deploy → Settings → Secrets and variables → Actions → Variables`에 다음을 등록합니다. 비밀번호·JWT 키는 여기에 넣지 않습니다.
 
 웹 우선 배포에는 `AWS_REGION`, `DEPLOY_BUCKET`, `WEB_BUCKET`, `CLOUDFRONT_DISTRIBUTION_ID`, `PUBLIC_BASE_URL` 다섯 값만 필수입니다. `MODELS_S3_URI`와 `EC2_INSTANCE_ID`는 전체 배포 전에 등록합니다.
+
+Spring 단독 배포에는 `AWS_REGION`, `DEPLOY_BUCKET`, `EC2_INSTANCE_ID`, `PUBLIC_BASE_URL`이 필수이며 `MODELS_S3_URI`는 필요하지 않습니다. `source_component=all`로 두면 Spring 저장소와 SHA를 자동 선택합니다. 자동 수집은 여전히 `all`을 실행하므로 이 단계에서는 `CD_ENABLED=false`를 유지합니다.
 
 | Variable | 값 |
 |---|---|
@@ -194,6 +206,7 @@ chagokdata/results/현승/onnx/
 
 ## 8. 성공 판단과 실패 복구
 
+- Spring 단독 배포는 기존 백엔드 상태인 `current/release.json`에 `deployment_scope=spring`을 기록합니다. 웹 상태는 건드리지 않습니다. 이후 첫 전체 배포가 실패하면 이 Spring 릴리스와 해당 준비 상태 검사로 복구합니다. 전체 배포 완료 뒤 Spring 단독 모드로 되돌리는 것은 차단하며, 이후 갱신에는 `all`을 사용합니다.
 - 빌드 전 SSM으로 Amazon Linux 2023/x86_64/Python 3.12·Java 21·비밀 환경 파일 준비를 확인합니다.
 - EC2는 버전별 디렉터리에 JAR·Python venv·모델을 설치하고 `/opt/chagok/current` 심볼릭 링크를 전환합니다. 기존 관리 버전은 `/opt/chagok/previous`로 남깁니다.
 - `/plate/health`가 실 ONNX 모델 준비를 반환하고 Spring `/auth/user`가 익명 요청에 정상 JSON 401/403을 반환해야 준비 완료입니다.
