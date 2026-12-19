@@ -1,8 +1,14 @@
 name: CHAGOK AWS production CD
+run-name: CHAGOK ${{ inputs.deployment_scope || 'all' }} deployment
 
 on:
   workflow_dispatch:
     inputs:
+      deployment_scope:
+        description: web deploys React only; all deploys the complete system
+        type: choice
+        options: [all, web]
+        default: all
       source_component:
         description: all automatically resolves successful current main versions
         type: choice
@@ -56,6 +62,7 @@ jobs:
         name: Validate AWS settings and exact successful source CI versions
         env:
           GH_TOKEN: ${{ github.token }}
+          DEPLOYMENT_SCOPE: ${{ inputs.deployment_scope }}
           SOURCE_COMPONENT: ${{ inputs.source_component }}
           SOURCE_REPOSITORY: ${{ inputs.source_repository }}
           SOURCE_REF: ${{ inputs.source_ref }}
@@ -70,6 +77,7 @@ jobs:
         run: python scripts/release.py plan
 
   integration:
+    if: inputs.deployment_scope != 'web'
     needs: plan
     uses: ./.github/workflows/integration-latest.yml
     with:
@@ -79,6 +87,7 @@ jobs:
       manifest_json: ${{ needs.plan.outputs.manifest_json }}
 
   deploy:
+    if: inputs.deployment_scope != 'web'
     needs: [plan, integration]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -197,3 +206,62 @@ jobs:
       - name: Restore previous managed backend and React release on failure
         if: failure() && steps.state.outputs.changed == 'true'
         run: python scripts/aws_deploy.py rollback
+
+  web:
+    name: React web only
+    if: inputs.deployment_scope == 'web'
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      DEPLOY_BUCKET: ${{ vars.DEPLOY_BUCKET }}
+      WEB_BUCKET: ${{ vars.WEB_BUCKET }}
+      CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+      PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+      RELEASE_ID: ${{ needs.plan.outputs.release_id }}
+      MANIFEST_JSON: ${{ needs.plan.outputs.manifest_json }}
+      AWS_PAGER: ''
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: AWS credentials from deployment user
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Read latest managed web release
+        id: state
+        run: python scripts/deploy_web.py state
+      - name: Exact React source
+        if: steps.state.outputs.changed == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.react_repository }}
+          ref: ${{ needs.plan.outputs.react_sha }}
+          path: react-source
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        if: steps.state.outputs.changed == 'true'
+        with:
+          node-version: '24'
+      - name: Build React for CloudFront
+        if: steps.state.outputs.changed == 'true'
+        working-directory: react-source
+        env:
+          VITE_API_URL: /backend
+          VITE_WOOK_API_URL: /backend
+          VITE_WOOK_MANAGEMENT_API_URL: /backend
+        run: |
+          npm ci
+          npm run build
+      - name: Publish React through S3 and CloudFront
+        if: steps.state.outputs.changed == 'true'
+        run: python scripts/deploy_web.py deploy
+      - name: Restore previous managed web release on failure
+        if: failure() && steps.state.outputs.changed == 'true'
+        run: python scripts/deploy_web.py rollback

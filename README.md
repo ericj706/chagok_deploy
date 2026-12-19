@@ -4,6 +4,8 @@
 
 현재 배포 대상은 **Amazon Linux 2023 / x86_64 EC2**입니다. [EC2 설정부터 자동 배포까지 단계별 실행 안내](docs/amazon-linux-setup.md)를 먼저 따라 진행합니다. `CD_ENABLED`를 설정하지 않으면 자동 CD는 실행되지 않으며, 필요한 AWS 설정이 없으면 접근 전에 중단됩니다.
 
+**모델 준비를 미루고 React 화면부터 배포하려면 [새 Web 버킷 연결 및 웹 우선 배포 안내](docs/web-first-deploy.md)를 따릅니다.** 같은 CD에서 `deployment_scope=web`을 선택하면 React의 성공한 현재 main CI만 확인하고 S3·CloudFront에 화면을 배포합니다. EC2·모델·Spring–DB 통합 검사는 실행하지 않습니다. `deployment_scope=all`은 기존 전체 배포이며 자동 수집도 전체 배포를 요청합니다. 웹부터 준비하는 동안에는 `CD_ENABLED=false`를 유지합니다.
+
 ```mermaid
 flowchart LR
   S[각 소스 저장소 main push] --> C[소스 CI와 재사용 통합 CI]
@@ -29,10 +31,12 @@ flowchart LR
 | [config/sources.json](config/sources.json) | 각 구성 요소의 기준 저장소와 기본 CI 파일 이름 |
 | [scripts/release.py](scripts/release.py) | 최신 main 및 성공한 push CI 확인, 배포 버전 계산, CD 자동 요청 |
 | [scripts/aws_deploy.py](scripts/aws_deploy.py) | S3 업로드·SSM 호출·CloudFront 갱신·외부 검사·복구 |
+| [scripts/deploy_web.py](scripts/deploy_web.py) | 모델·EC2 없이 React만 배포하고 별도의 웹 성공 버전 기록 |
 | [scripts/deploy_backend.py](scripts/deploy_backend.py) | EC2의 버전 전환·모델 준비 확인·이전 버전 복구 |
 | [infra/](infra/) | Amazon Linux 초기 설정, systemd, NGINX, 환경 변수 예시 |
 | [scripts/resolve_dependencies.py](scripts/resolve_dependencies.py) | Amazon Linux 안에서 CPU wheel 버전·해시·플랫폼 선택 |
 | [docs/amazon-linux-setup.md](docs/amazon-linux-setup.md) | 현재 EC2에서 자동 배포까지 실행 순서 |
+| [docs/web-first-deploy.md](docs/web-first-deploy.md) | 새 비공개 Web S3·기존 CloudFront 연결 및 React 우선 배포 |
 | [tests/](tests/) | 잘못된 버전 배포 차단·무결성·실패 처리 회귀 테스트 |
 
 ## 1. 기존 소스 CI 연결
@@ -65,6 +69,8 @@ integration:
 Flutter는 모바일 클라이언트이므로 소스 버전은 기록하되 EC2·웹 S3 배포 대상에는 포함하지 않습니다. 앱 배포는 별도의 Android/iOS 서명·스토어 배포 과정입니다. Flutter 단독 변경은 이 AWS CD를 실행시키지 않습니다. 배포 후 Flutter의 API 주소는 `https://서비스주소/backend`로 설정합니다.
 
 ## 2. AWS에서 먼저 준비할 것
+
+아래 목록은 **전체 배포(`all`)** 기준입니다. 웹 우선 배포(`web`)에는 Web S3·Deploy S3·CloudFront·배포 사용자 권한만 준비하면 됩니다. EC2와 모델은 이후 전체 배포 때 준비합니다.
 
 | 리소스 | 준비 내용 |
 |---|---|
@@ -151,6 +157,8 @@ chagokdata/results/현승/onnx/
 
 `chagok_deploy → Settings → Secrets and variables → Actions → Variables`에 다음을 등록합니다. 비밀번호·JWT 키는 여기에 넣지 않습니다.
 
+웹 우선 배포에는 `AWS_REGION`, `DEPLOY_BUCKET`, `WEB_BUCKET`, `CLOUDFRONT_DISTRIBUTION_ID`, `PUBLIC_BASE_URL` 다섯 값만 필수입니다. `MODELS_S3_URI`와 `EC2_INSTANCE_ID`는 전체 배포 전에 등록합니다.
+
 | Variable | 값 |
 |---|---|
 | `CD_ENABLED` | 준비 중에는 없거나 `false`, 최종 활성화 때 `true` |
@@ -178,7 +186,7 @@ chagokdata/results/현승/onnx/
 
 1. 위 리소스·권한·환경 파일·스키마·모델을 준비하고 Python 배포 전 해결 사항을 반영합니다.
 2. 세 런타임 소스 저장소의 현재 main CI가 모두 성공했는지 확인합니다.
-3. `Actions → CHAGOK AWS production CD → Run workflow`에서 **deploy 브랜치**, `source_component=all`을 선택합니다. 나머지 입력은 비웁니다.
+3. `Actions → CHAGOK AWS production CD → Run workflow`에서 **deploy 브랜치**, `deployment_scope=all`, `source_component=all`을 선택합니다. 나머지 입력은 비웁니다. React만 먼저 배포할 때는 [웹 우선 배포 안내](docs/web-first-deploy.md)에 따라 `deployment_scope=web`을 선택합니다.
 4. 통합 검사, 빌드, SSM, 모델 준비, CloudFront 갱신, 공개 경로 검사가 모두 성공하는지 확인합니다.
 5. GitHub Variable `CD_ENABLED=true`로 바꾸면 이후 새 main CI 성공 버전을 약 5분 간격으로 자동 수집합니다.
 
@@ -191,6 +199,7 @@ chagokdata/results/현승/onnx/
 - `/plate/health`가 실 ONNX 모델 준비를 반환하고 Spring `/auth/user`가 익명 요청에 정상 JSON 401/403을 반환해야 준비 완료입니다.
 - React는 해시된 assets를 먼저, index.html을 마지막에 올립니다. 이전 assets는 열린 탭과 롤백을 위해 남깁니다. CloudFront 무효화 완료를 기다립니다.
 - 공개 URL의 React 릴리스 메타데이터 및 `/backend/auth/user`의 Spring JSON 오류 형식까지 확인합니다. 모든 단계가 끝나야 `s3://DEPLOY_BUCKET/current/release.json`을 새 성공 버전으로 갱신합니다.
+- 웹 우선 배포의 성공 상태는 `current/web-release.json`에 별도로 저장합니다. 전체 배포의 `current/release.json`을 덮어쓰지 않습니다. 웹 복구에는 현재 Web 버킷·CloudFront에 해당하는 두 기록 중 가장 최근 성공 버전을 사용합니다. Web 버킷을 교체하면 새 버킷에서는 첫 배포로 취급합니다.
 - 실패하면 직전 **이 파이프라인으로 관리된** 백엔드와 React 버전을 복구합니다. EC2 준비 검사 실패는 원격 스크립트에서도 즉시 복구합니다. 첫 배포에는 이전 버전이 없으므로 백엔드는 중지할 수 있으나 이전 웹 화면을 복원할 수는 없습니다.
 - GitHub 실행을 강제로 취소하거나 EC2/네트워크 자체가 장애이면 자동 복구를 보장할 수 없습니다. SSM 명령 상태와 `journalctl -u chagok-python -u chagok-spring`을 확인합니다. 배포 이력 S3와 현재/이전 EC2 디렉터리를 먼저 확인한 뒤 복구합니다.
 

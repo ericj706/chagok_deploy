@@ -15,6 +15,7 @@ from urllib.request import urlopen
 from release import emit, summary
 
 STATE = Path("previous-state.json")
+WEB_STATE = Path('previous-web-state.json')
 
 
 def aws(*args, capture=True):
@@ -23,27 +24,46 @@ def aws(*args, capture=True):
     return result.stdout.strip() if capture else ""
 
 
-def read_state(bucket):
+def read_json_state(bucket, key, destination):
     result = subprocess.run(
-        ["aws", "s3api", "get-object", "--bucket", bucket, "--key", "current/release.json", str(STATE)],
+        ["aws", "s3api", "get-object", "--bucket", bucket, "--key", key, str(destination)],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     if result.returncode:
         if "NoSuchKey" not in result.stderr and "404" not in result.stderr:
             raise RuntimeError("Cannot read deployment state: " + result.stderr)
-        STATE.write_text("{}\n", encoding="utf-8")
-    value = json.loads(STATE.read_text(encoding="utf-8"))
+        destination.write_text("{}\n", encoding="utf-8")
+    return json.loads(destination.read_text(encoding="utf-8"))
+
+
+def read_state(bucket):
+    value = read_json_state(bucket, 'current/release.json', STATE)
     if value:
-        if value.get("web_bucket") != os.environ["WEB_BUCKET"]:
-            raise ValueError("WEB_BUCKET differs from the previous environment. Use a separate DEPLOY_BUCKET.")
         if value.get("ec2_instance_id") != os.environ["EC2_INSTANCE_ID"]:
             raise ValueError("EC2 differs from the previous environment. Use a separate DEPLOY_BUCKET.")
     return value
 
 
+def read_web_state(bucket, full_state=None):
+    web = read_json_state(bucket, 'current/web-release.json', Path('web-release-state.json'))
+    if full_state is None:
+        full_state = read_json_state(bucket, 'current/release.json', Path('backend-release-state.json'))
+    candidates = [item for item in (web, full_state) if item and
+                  item.get('web_bucket') == os.environ['WEB_BUCKET'] and
+                  item.get('cloudfront_distribution_id', os.environ['CLOUDFRONT_DISTRIBUTION_ID'])
+                  == os.environ['CLOUDFRONT_DISTRIBUTION_ID']]
+    previous = max(candidates, key=lambda item: float(item.get('deployed_at', 0)), default={})
+    WEB_STATE.write_text(json.dumps(previous), encoding='utf-8')
+    return previous
+
+
 def state():
     old = read_state(os.environ["DEPLOY_BUCKET"])
-    changed = old.get("release_id") != os.environ["RELEASE_ID"]
+    read_web_state(os.environ['DEPLOY_BUCKET'], old)
+    changed = (old.get("release_id") != os.environ["RELEASE_ID"] or
+               old.get('web_bucket') != os.environ['WEB_BUCKET'] or
+               old.get('cloudfront_distribution_id', os.environ['CLOUDFRONT_DISTRIBUTION_ID'])
+               != os.environ['CLOUDFRONT_DISTRIBUTION_ID'])
     emit({"changed": str(changed).lower()})
     summary("New release required." if changed else "This exact source/config/model version is already deployed.")
 
@@ -195,7 +215,9 @@ def verify():
     current = json.loads(Path("artifacts/release.json").read_text(encoding="utf-8"))
     current.update({"web_bucket": os.environ["WEB_BUCKET"],
                     "ec2_instance_id": os.environ["EC2_INSTANCE_ID"],
-                    "deployment_config": os.environ["GITHUB_SHA"]})
+                    "deployment_config": os.environ["GITHUB_SHA"],
+                    'cloudfront_distribution_id': os.environ['CLOUDFRONT_DISTRIBUTION_ID'],
+                    'deployed_at': time.time()})
     Path("current-release.json").write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
     aws("s3", "cp", "current-release.json",
         f"s3://{os.environ['DEPLOY_BUCKET']}/current/release.json", "--only-show-errors")
@@ -211,7 +233,8 @@ def rollback():
         backend("rollback")
     except (RuntimeError, subprocess.CalledProcessError) as error:
         errors.append(str(error))
-    old = json.loads(STATE.read_text(encoding="utf-8"))
+    previous_web = WEB_STATE if WEB_STATE.exists() else STATE
+    old = json.loads(previous_web.read_text(encoding="utf-8"))
     if Path("web-started").exists():
         if old.get("release_id"):
             try:
