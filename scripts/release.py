@@ -124,7 +124,7 @@ def summary(text):
 
 
 def preflight():
-    required = ["AWS_REGION", "AWS_ROLE_ARN", "DEPLOY_BUCKET", "WEB_BUCKET",
+    required = ["AWS_REGION", "DEPLOY_BUCKET", "WEB_BUCKET",
                 "EC2_INSTANCE_ID", "CLOUDFRONT_DISTRIBUTION_ID", "PUBLIC_BASE_URL",
                 "MODELS_S3_URI"]
     missing = [name for name in required if not os.environ.get(name)]

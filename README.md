@@ -11,13 +11,13 @@ flowchart LR
   P --> D[deploy 브랜치 CD]
   D --> I[동일 SHA 조합으로 통합 검사]
   I --> B[Spring JAR · Python 번들 · React 빌드]
-  B --> A[OIDC 임시 AWS 인증]
+  B --> A[GitHub Secrets로 AWS 인증]
   A --> E[S3 버전 보관 → SSM → EC2]
   E --> W[React S3 갱신 → CloudFront 무효화]
   W --> H[외부 경로 검사 → 성공 버전 기록]
 ```
 
-실제 워크플로에서는 S3의 이전 버전을 확인하기 위해 빌드 전에 OIDC 인증을 받습니다. 같은 소스·배포 설정·모델 버전이 이미 배포되어 있으면 빌드와 서버 변경을 생략합니다.
+실제 워크플로에서는 S3의 이전 버전을 확인하기 위해 빌드 전에 GitHub Secrets의 배포용 Access Key로 AWS 인증을 받습니다. 같은 소스·배포 설정·모델 버전이 이미 배포되어 있으면 빌드와 서버 변경을 생략합니다.
 
 파일의 역할은 다음과 같습니다.
 
@@ -75,7 +75,7 @@ Flutter는 모바일 클라이언트이므로 소스 버전은 기록하되 EC2�
 | 모델 S3 prefix | 수정하지 않는 버전 경로. 예: `s3://모델버킷/chagok/models/v1/` |
 | CloudFront | 기본 경로 `/*` → React S3, `/backend/*` → EC2 NGINX |
 | EC2 HTTPS origin | 별도 도메인·TLS 인증서·NGINX. CloudFront → origin HTTPS 연결 |
-| IAM | GitHub OIDC 배포 역할, EC2 인스턴스 역할 |
+| IAM | GitHub 배포용 IAM 사용자, EC2 인스턴스 역할 |
 
 Spring과 Python은 같은 EC2의 `127.0.0.1:8080`, `127.0.0.1:8000`에서 실행합니다. 외부로 8080·8000을 열지 않습니다. Spring이 RDS에 연결하고, AI 요청은 내부 FastAPI로 전달합니다. Redis·고객 업로드 S3는 해당 애플리케이션 기능과 설정을 별도로 연결해야 하며 이 CD에서 생성하지 않습니다.
 
@@ -91,18 +91,19 @@ VITE_WOOK_MANAGEMENT_API_URL=/backend
 
 NGINX는 `/backend/login_admin`을 Spring의 `/login_admin`으로 전달합니다. [infra/nginx-backend.conf](infra/nginx-backend.conf)를 HTTPS server 블록 안에 포함하고 `sudo nginx -t` 후 반영합니다. TLS나 기존 NGINX 설정을 스크립트가 덮어쓰지 않습니다.
 
-## 3. IAM과 GitHub OIDC
+## 3. IAM과 GitHub Access Key 인증
 
-장기 AWS Access Key를 GitHub Secrets에 저장하지 않습니다. GitHub의 `https://token.actions.githubusercontent.com` OIDC provider와 `sts.amazonaws.com` audience를 등록하고 배포 역할에 연결합니다.
+현재 계정 환경에서는 OIDC 공급자 등록 대신 배포 전용 IAM 사용자의 Access Key를 사용합니다. EC2와 GitHub의 권한은 각각 준비합니다.
 
-- OIDC 신뢰 조건은 **ericj706/chagok_deploy의 deploy 브랜치만** 허용합니다. 일반적인 subject 형식은 `repo:ericj706/chagok_deploy:ref:refs/heads/deploy`입니다. GitHub의 immutable subject 형식이 적용되는 저장소는 실제 subject의 ID 형식에 맞춰야 합니다. 계정 전체나 모든 브랜치에 wildcard를 열지 않습니다.
-- 이 워크플로는 GitHub Environment를 지정하지 않습니다. Environment를 추가하면 OIDC subject도 환경 형식에 맞게 바꿔야 합니다.
-- 역할의 최대 세션 시간은 **7200초 이상**으로 설정합니다. 워크플로는 2시간의 임시 자격 증명을 요청합니다.
-- 배포 역할: 배포·웹 S3 버킷의 ListBucket/GetObject/PutObject, S3 간 기본 복사용 GetObjectTagging/PutObjectTagging, 지정 CloudFront distribution의 CreateInvalidation/GetInvalidation, 지정 EC2와 `AWS-RunShellScript` document의 ssm:SendCommand, ssm:GetCommandInvocation/CancelCommand 권한이 필요합니다. 후자의 상태 조회/취소는 AWS의 지원 범위에 따라 `Resource: "*"`를 사용합니다.
-- EC2 인스턴스 역할: `AmazonSSMManagedInstanceCore`와 배포·모델 S3 prefix의 ListBucket/GetObject 권한을 연결합니다. 앱의 고객 파일 업로드용 S3 권한은 별도로 최소 범위로 연결합니다.
-- S3에 SSE-KMS를 사용하면 각 역할에 해당 KMS 키 권한도 추가합니다.
+- EC2 인스턴스 역할: `AmazonSSMManagedInstanceCore`와 배포·모델 S3 prefix의 ListBucket/GetObject 권한을 연결합니다. EC2에는 배포용 Access Key를 복사하지 않습니다.
+- GitHub 배포 사용자 `chagok-github-deploy`: 배포·웹 S3의 ListBucket/GetObject/PutObject/GetObjectTagging/PutObjectTagging, 지정 EC2와 AWS-RunShellScript 문서의 ssm:SendCommand, ssm:GetCommandInvocation/CancelCommand, 지정 CloudFront distribution의 CreateInvalidation/GetInvalidation 권한을 부여합니다.
+- 해당 사용자의 Access Key ID와 Secret Access Key를 이 저장소의 **Actions Repository Secrets**에 등록합니다. 이름은 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`입니다. Variables나 소스 코드에 저장하지 않습니다.
+- 비밀 키는 채팅·로그에 공개하지 않고, 정기적으로 교체합니다. 발급할 때 배포에 필요한 리소스와 작업만 허용합니다.
+- S3에 SSE-KMS를 사용하면 해당 IAM 사용자와 EC2 역할에 필요한 KMS 키 권한도 추가합니다.
 
-공식 참고: [GitHub AWS OIDC](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws), [AWS credentials action](https://github.com/aws-actions/configure-aws-credentials), [SSM 명령 상태](https://docs.aws.amazon.com/systems-manager/latest/userguide/monitor-commands.html).
+워크플로는 `configure-aws-credentials`에 두 Secret을 전달합니다. OIDC 공급자, GitHub용 역할 신뢰 정책, `AWS_ROLE_ARN`, `id-token: write`는 현재 인증 방식에 사용하지 않습니다. Secret이 빠지면 plan 단계에서 설정할 이름을 안내하고 중단합니다. 이 확인은 Secret 값 대신 존재 여부만 사용합니다.
+
+공식 참고: [AWS credentials action](https://github.com/aws-actions/configure-aws-credentials#non-oidc-authentication-options), [IAM Access Key 관리](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_access-keys.html), [SSM 명령 상태](https://docs.aws.amazon.com/systems-manager/latest/userguide/monitor-commands.html).
 
 ## 4. EC2 1회 초기 설정
 
@@ -154,7 +155,6 @@ chagokdata/results/현승/onnx/
 |---|---|
 | `CD_ENABLED` | 준비 중에는 없거나 `false`, 최종 활성화 때 `true` |
 | `AWS_REGION` | 사용할 AWS 리전 |
-| `AWS_ROLE_ARN` | GitHub OIDC 배포 역할 ARN |
 | `DEPLOY_BUCKET` | 배포 보관용 S3 버킷 이름 |
 | `WEB_BUCKET` | React 파일용 S3 버킷 이름 |
 | `EC2_INSTANCE_ID` | 배포할 EC2 ID |
@@ -163,7 +163,14 @@ chagokdata/results/현승/onnx/
 | `MODELS_S3_URI` | 위 구조의 모델들이 있는 버전별 S3 prefix |
 | `DEPLOY_CONFIG_VERSION` | 선택. 기본 `1`. 운영 환경 파일을 바꾼 뒤 재배포할 때 증가 |
 
-Actions의 GITHUB_TOKEN 권한은 수집 job에 `actions: write`, 배포 job에 `id-token: write`를 선언했습니다. 조직/저장소의 Actions 정책에서도 이를 허용해야 합니다. GitHub 토큰의 workflow_dispatch 호출은 새 CD 실행을 만들 수 있습니다.
+**Secrets** 탭에는 다음 두 개를 별도로 등록합니다.
+
+| Repository Secret | 값 |
+|---|---|
+| `AWS_ACCESS_KEY_ID` | 배포 전용 IAM 사용자의 Access Key ID |
+| `AWS_SECRET_ACCESS_KEY` | 같은 키 쌍의 Secret Access Key |
+
+수집 job의 GITHUB_TOKEN에는 `actions: write`를 선언했습니다. 조직/저장소의 Actions 정책에서도 이를 허용해야 합니다. GitHub 토큰의 workflow_dispatch 호출은 새 CD 실행을 만들 수 있습니다.
 
 모델 prefix·운영 환경 값만 바꾸고 소스 커밋을 바꾸지 않았다면 `DEPLOY_CONFIG_VERSION`을 올리고 수동 CD를 한 번 실행합니다. 자동 수집은 소스 CI 완료 시간과 배포 설정 커밋 변경을 기준으로 실행 요청을 줄입니다.
 

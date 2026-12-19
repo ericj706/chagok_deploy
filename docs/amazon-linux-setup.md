@@ -11,7 +11,7 @@
 | 3 | EC2 | bootstrap 실행, Java 21·Python 3.12 준비 |
 | 4 | AWS/RDS 및 EC2 | 운영 스키마·환경 파일·모델 준비 |
 | 5 | DNS·EC2·CloudFront | HTTPS origin과 웹/API 분기 |
-| 6 | IAM·GitHub | OIDC 역할과 GitHub Variables 입력 |
+| 6 | IAM·GitHub | 배포 사용자 Access Key와 GitHub Secrets/Variables 입력 |
 | 7 | GitHub Actions | deploy 브랜치 첫 CD 성공 |
 | 8 | GitHub | CD_ENABLED=true로 자동 수집 활성화 |
 
@@ -152,18 +152,27 @@ API behavior의 origin request policy는 Authorization·쿠키·Origin·쿼리 �
 
 SPA fallback은 웹 경로에만 적용하고 `/backend/*`의 401/403을 index.html로 바꾸지 않도록 합니다. 영상 업로드 용량, SSE, 분석 처리 시간에 맞게 CloudFront와 NGINX 제한을 설정합니다. 공개 URL이 HTTPS이고 React S3가 CloudFront로 조회 가능한지 확인합니다.
 
-## 6. 배포 역할과 GitHub Variables 등록
+## 6. 배포 IAM 사용자와 GitHub Secrets/Variables 등록
 
-EC2 인스턴스 역할과 **GitHub Actions 배포 역할은 별개**입니다. IAM에서 GitHub OIDC provider와 배포 역할을 준비합니다. 신뢰 범위는 `ericj706/chagok_deploy`의 `deploy` 브랜치로 제한합니다. OIDC subject 형식과 필요한 정책은 [README의 IAM 설명](../README.md#3-iam과-github-oidc)을 따릅니다.
+EC2 인스턴스 역할과 **GitHub Actions 배포용 IAM 사용자는 별개**입니다. GitHub는 IAM 사용자의 Access Key로 인증하며, EC2는 기존 인스턴스 역할로 SSM/S3에 접근합니다.
 
-배포 역할은 배포/웹 S3의 목록·객체 읽기·쓰기와 객체 태그 읽기/쓰기(기본 S3 간 복사), 지정 EC2의 SSM 명령 실행/조회/취소, 지정 CloudFront의 무효화/상태 조회 권한이 필요합니다. SSE-KMS를 쓰면 키 권한도 필요합니다. 역할 최대 세션 시간은 7200초 이상으로 설정합니다.
+1. IAM 사용자 `chagok-github-deploy`를 만듭니다. 콘솔 로그인용 비밀번호는 필요하지 않습니다.
+2. 배포/웹 S3 목록·객체 읽기/쓰기·객체 태그 읽기/쓰기, 지정 EC2와 AWS-RunShellScript 문서에 대한 SSM 명령 실행, 명령 결과 조회/취소, 지정 CloudFront의 무효화/상태 조회 권한을 사용자에게 연결합니다. 필요한 정책 범위는 [README IAM 설명](../README.md#3-iam과-github-access-key-인증)을 참고합니다.
+3. 사용자 상세 → 보안 자격 증명 → 액세스 키 생성에서 키 쌍을 발급합니다.
+4. GitHub `chagok_deploy → Settings → Secrets and variables → Actions → Secrets → New repository secret`에서 아래 두 값을 등록합니다.
+
+| Repository Secret | 입력값 |
+|---|---|
+| `AWS_ACCESS_KEY_ID` | 발급한 Access Key ID |
+| `AWS_SECRET_ACCESS_KEY` | 발급한 Secret Access Key |
+
+Secret Access Key는 생성할 때만 표시됩니다. GitHub Secrets에 저장하고 코드·채팅·로그에는 넣지 않습니다. 배포용 키를 정기적으로 교체합니다. OIDC 공급자나 GitHub 배포용 역할은 현재 방식에 필요하지 않습니다.
 
 GitHub `chagok_deploy → Settings → Secrets and variables → Actions → Variables`에 등록합니다.
 
 | 이름 | 입력값 |
 |---|---|
 | `AWS_REGION` | 사용 중인 AWS 리전 |
-| `AWS_ROLE_ARN` | GitHub OIDC 배포 역할 ARN |
 | `DEPLOY_BUCKET` | 배포 버전 보관용 비공개 버킷 이름 |
 | `WEB_BUCKET` | React 전용 버킷 이름. 배포 버킷과 별도 |
 | `EC2_INSTANCE_ID` | 현재 Amazon Linux EC2 ID |
@@ -173,7 +182,7 @@ GitHub `chagok_deploy → Settings → Secrets and variables → Actions → Var
 | `DEPLOY_CONFIG_VERSION` | 처음에는 `1` |
 | `CD_ENABLED` | 첫 검증 전에는 `false` |
 
-DB 비밀번호·JWT 키·Gemini 키는 EC2 환경 파일에 보관합니다. GitHub에는 AWS Access Key를 넣지 않습니다.
+DB 비밀번호·JWT 키·Gemini 키는 EC2 환경 파일에 보관합니다. AWS 배포용 키는 위 GitHub Secrets 두 항목으로만 등록합니다.
 
 ## 7. 첫 CD를 수동 실행하고 결과 확인
 
@@ -187,7 +196,7 @@ CD는 다음 순서로 진행합니다.
 
 1. 최신 main SHA와 성공한 소스 CI 확인
 2. 같은 SHA 조합으로 Spring–DB 통합 검사
-3. OIDC 인증, 이전 성공 버전 조회
+3. GitHub Secrets의 Access Key로 AWS 인증, 이전 성공 버전 조회
 4. SSM으로 EC2의 AL2023/x86_64/Python3.12·Java21·환경 파일을 사전 검사
 5. GitHub Actions에서 Spring JAR·React 빌드, Amazon Linux 컨테이너에서 Python CPU wheel 해시 선택
 6. 버전별 S3 업로드 → SSM으로 EC2에 설치 → systemd 서비스 시작

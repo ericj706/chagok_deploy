@@ -43,6 +43,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Require AWS credential secrets
+        env:
+          AWS_ACCESS_KEY_ID_SET: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
+          AWS_SECRET_ACCESS_KEY_SET: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' }}
+        run: |
+          if [[ "$AWS_ACCESS_KEY_ID_SET" != true || "$AWS_SECRET_ACCESS_KEY_SET" != true ]]; then
+            echo "::error::Set repository Secrets AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY."
+            exit 1
+          fi
       - id: plan
         name: Validate AWS settings and exact successful source CI versions
         env:
@@ -51,7 +60,6 @@ jobs:
           SOURCE_REPOSITORY: ${{ inputs.source_repository }}
           SOURCE_REF: ${{ inputs.source_ref }}
           AWS_REGION: ${{ vars.AWS_REGION }}
-          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
           DEPLOY_BUCKET: ${{ vars.DEPLOY_BUCKET }}
           WEB_BUCKET: ${{ vars.WEB_BUCKET }}
           EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
@@ -76,7 +84,6 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-      id-token: write
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
       DEPLOY_BUCKET: ${{ vars.DEPLOY_BUCKET }}
@@ -91,13 +98,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: AWS short-lived credentials via OIDC
+      - name: AWS credentials from deployment user
         uses: aws-actions/configure-aws-credentials@v6.3.3
         with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ vars.AWS_REGION }}
-          role-session-name: chagok-${{ github.run_id }}
-          role-duration-seconds: 7200
       - name: Read last successful deployment
         id: state
         run: python scripts/aws_deploy.py state
