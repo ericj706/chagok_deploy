@@ -218,9 +218,9 @@ def activate(bucket, release_id, models_uri, previous_id='', scope='all'):
         required = [
             'model/slot.onnx', 'model/car_seg.onnx', 'model/car_obb.onnx',
             'model/yolo26l-seg.onnx', 'model/model.onnx', 'model/model.onnx.data',
-            'chagokdata/results/현승/onnx/plate_yolo.onnx',
-            'chagokdata/results/현승/onnx/plate_ocr.onnx',
-            'chagokdata/results/현승/onnx/ocr_chars.json',
+            'model/plate/plate_yolo.onnx',
+            'model/plate/plate_ocr.onnx',
+            'model/plate/ocr_chars.json',
         ]
         for name in required:
             if not (models / name).is_file():

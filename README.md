@@ -149,11 +149,13 @@ model/
   yolo26l-seg.onnx
   model.onnx
   model.onnx.data
-chagokdata/results/현승/onnx/
-  plate_yolo.onnx
-  plate_ocr.onnx
-  ocr_chars.json
+  plate/
+    plate_yolo.onnx
+    plate_ocr.onnx
+    ocr_chars.json
 ```
+
+별도 모델 버킷 없이 기존 Deploy 버킷의 `models/v1/` 아래에 위 `model/` 폴더를 업로드해도 됩니다. 이 경우 `MODELS_S3_URI=s3://실제Deploy버킷이름/models/v1/`로 설정합니다. 전체 배포(`all`)가 모델을 EC2 릴리스의 `models/`에 내려받고 Python 프로젝트의 `model/` 경로로 연결합니다. `web`·`spring` 배포는 모델을 내려받지 않습니다. 번호판 세 파일은 현재 Python의 `Service/plate_paths.py`가 사용하는 `model/plate/`에 있어야 하며, 같은 배포 묶음의 파일을 사용합니다.
 
 `model.onnx`와 `model.onnx.data`는 현재 통합 AppStart가 챗봇 임베딩 모델도 import하기 때문에 필요합니다. 모델을 교체할 때는 기존 prefix를 덮어쓰지 말고 새 버전 경로를 만듭니다. 이전 배포는 자기 모델 사본을 유지합니다. Python 의존성은 CD의 공식 Amazon Linux 2023 컨테이너에서 Python 3.12 CPU wheel을 해시와 버전으로 고정해 번들에 넣습니다. Ubuntu runner에서 선택한 glibc 의존 wheel을 그대로 보내지 않습니다. 번들에 OS·CPU·Python·glibc 정보를 함께 넣고 EC2에서 플랫폼과 wheel 해시를 검사하며 설치합니다. Docker는 CI/CD 검사에 사용하며 EC2에 설치할 필요는 없습니다. 새 소스 릴리스가 새 의존성을 선택할 수 있으므로 장기적으로 소스 저장소 자체의 lock 파일도 관리하는 것이 좋습니다.
 
