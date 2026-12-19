@@ -45,9 +45,23 @@ def resolve(requirements, output, cpu_torch=False):
         subprocess.run(base + ['--extra-index-url', 'https://download.pytorch.org/whl/cpu',
                               *constraints, '-r', str(requirements), '--report', str(output)], check=True)
     report = json.loads(output.read_text(encoding='utf-8'))
-    names = {row['metadata']['name'].lower() for row in report['install']}
-    if any(name.startswith('nvidia-') for name in names):
-        raise ValueError('GPU dependencies were selected for a CPU deployment.')
+    names = {
+        row['metadata']['name'].lower().replace('_', '-')
+        for row in report['install']
+    }
+    # 관리·모니터링용 Python 바인딩만 허용
+    allowed_nvidia_packages = {'nvidia-ml-py'}
+
+    gpu_packages = sorted(
+        name for name in names
+        if name.startswith('nvidia-')
+        and name not in allowed_nvidia_packages
+    )
+    if gpu_packages:
+        raise ValueError(
+            'GPU dependencies were selected for a CPU deployment: '
+            + ', '.join(gpu_packages)
+        )
     if cpu_torch and not {'torch', 'torchvision'} <= names:
         raise ValueError('The runtime report is missing the selected CPU packages.')
     output.with_name('dependency-platform.json').write_text(
