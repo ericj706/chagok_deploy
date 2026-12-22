@@ -217,7 +217,7 @@ def activate(bucket, release_id, models_uri, previous_id='', scope='all'):
         run('aws', 's3', 'sync', models_uri, str(models), '--only-show-errors')
         required = [
             'model/slot.onnx', 'model/car_seg.onnx', 'model/car_obb.onnx',
-            'model/yolo26l-seg.onnx', 'model/model.onnx', 'model/model.onnx.data',
+            'model/model.onnx', 'model/model.onnx.data',
             'model/plate/plate_yolo.onnx',
             'model/plate/plate_ocr.onnx',
             'model/plate/ocr_chars.json',
