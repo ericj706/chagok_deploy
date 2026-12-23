@@ -15,26 +15,33 @@ permissions:
   contents: read
   actions: read
 
+# 복구가 끝나기 전에 다음 Flutter 배포가 시작되지 않도록 합니다.
 concurrency:
   group: chagok-flutter-web
   cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_PAGER: ''
+  WEB_BUCKET: ${{ vars.WEB_BUCKET }}
+  DEPLOY_BUCKET: ${{ vars.DEPLOY_BUCKET }}
+  CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+  PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+  FLUTTER_WEB_BUCKET: ${{ vars.FLUTTER_WEB_BUCKET }}
+  FLUTTER_FIREBASE_PUSH_CONFIG_JS: ${{ vars.FLUTTER_FIREBASE_PUSH_CONFIG_JS }}
 
 jobs:
   deploy:
     if: github.event_name == 'workflow_dispatch' || vars.FLUTTER_WEB_CD_ENABLED == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
 
-    env:
-      GH_TOKEN: ${{ github.token }}
-      AWS_REGION: ${{ vars.AWS_REGION }}
-      AWS_PAGER: ''
-      WEB_BUCKET: ${{ vars.WEB_BUCKET }}
-      DEPLOY_BUCKET: ${{ vars.DEPLOY_BUCKET }}
-      CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
-      PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
-      FLUTTER_WEB_BUCKET: ${{ vars.FLUTTER_WEB_BUCKET }}
-      FLUTTER_FIREBASE_PUSH_CONFIG_JS: ${{ vars.FLUTTER_FIREBASE_PUSH_CONFIG_JS }}
+    outputs:
+      changed: ${{ steps.plan.outputs.changed }}
+      release_id: ${{ steps.plan.outputs.release_id }}
+      backup_prefix: ${{ steps.backup.outputs.prefix }}
+      publish_started: ${{ steps.start.outputs.started }}
 
     steps:
       - name: Configure AWS credentials
@@ -59,6 +66,8 @@ jobs:
           from urllib.parse import urlencode, urlsplit
           from urllib.request import Request, urlopen
 
+          temporary = Path(os.environ["RUNNER_TEMP"])
+
           def output(**values):
               with open(os.environ["GITHUB_OUTPUT"], "a") as file:
                   for key, value in values.items():
@@ -74,6 +83,25 @@ jobs:
               )
               with urlopen(request, timeout=30) as response:
                   return json.load(response)
+
+          def read_state(bucket, key, filename):
+              destination = temporary / filename
+              result = subprocess.run([
+                  "aws", "s3api", "get-object",
+                  "--bucket", bucket,
+                  "--key", key,
+                  str(destination),
+              ], capture_output=True, text=True)
+
+              if result.returncode:
+                  if "NoSuchKey" in result.stderr:
+                      return {}
+                  raise RuntimeError(result.stderr)
+
+              value = json.loads(destination.read_text(encoding="utf-8"))
+              if not isinstance(value, dict):
+                  raise RuntimeError("배포 상태 파일 형식을 확인하세요: " + key)
+              return value
 
           repo = "ericj706/chagok_flutter"
           sha = github(f"repos/{repo}/commits/main")["sha"]
@@ -136,12 +164,9 @@ jobs:
               or parsed.query
               or parsed.fragment
           ):
-              raise SystemExit("PUBLIC_BASE_URL에는 기존 CloudFront 루트 주소를 넣으세요.")
+              raise SystemExit("PUBLIC_BASE_URL에 CloudFront 루트 주소를 넣으세요.")
 
-          origins = {
-              item["Id"]: item
-              for item in cfg["Origins"]["Items"]
-          }
+          origins = {item["Id"]: item for item in cfg["Origins"]["Items"]}
           behaviors = {
               item["PathPattern"]: item
               for item in cfg.get("CacheBehaviors", {}).get("Items", [])
@@ -172,13 +197,13 @@ jobs:
                   raise SystemExit(f"뷰어 요청 Function을 연결하세요: {path}")
 
           if len(target_ids) != 1:
-              raise SystemExit("Flutter 동작 네 개는 같은 Flutter 원본을 사용해야 합니다.")
+              raise SystemExit("Flutter 동작 네 개는 같은 원본을 사용해야 합니다.")
 
           target_id = next(iter(target_ids))
           origin = origins[target_id]
 
           if not origin["DomainName"].startswith(bucket + ".s3."):
-              raise SystemExit("Flutter 동작의 S3 원본을 확인하세요.")
+              raise SystemExit("Flutter S3 원본을 확인하세요.")
 
           if origin.get("OriginPath", ""):
               raise SystemExit("Flutter S3 원본 경로는 비워두세요.")
@@ -199,25 +224,39 @@ jobs:
               json.dumps(fingerprint, sort_keys=True).encode()
           ).hexdigest()[:24]
 
-          temporary = Path(os.environ["RUNNER_TEMP"])
-          previous_file = temporary / "flutter-previous.json"
-          result = subprocess.run([
-              "aws", "s3api", "get-object",
-              "--bucket", bucket,
-              "--key", "app/deployment.json",
-              str(previous_file),
-          ], capture_output=True, text=True)
+          previous = read_state(
+              bucket, "app/deployment.json", "flutter-previous.json"
+          )
+          failure = read_state(
+              bucket,
+              "backups/flutter-web/last-failure.json",
+              "flutter-last-failure.json",
+          )
 
-          previous = {}
-          if result.returncode == 0:
-              previous = json.loads(previous_file.read_text())
-          elif "NoSuchKey" not in result.stderr:
-              raise SystemExit(result.stderr)
+          # 복구가 끝나지 않은 상태에서 새 백업으로 덮어쓰지 않습니다.
+          if failure.get("publish_started") and not failure.get("recovered"):
+              raise SystemExit(
+                  "이전 Flutter 자동 복구가 완료되지 않았습니다. "
+                  "이전 실행의 Restore previous Flutter release 작업부터 확인하세요."
+              )
 
           force = os.environ.get("FORCE_DEPLOY", "").lower() == "true"
           changed = force or previous.get("release_id") != release_id
 
-          plan = {"release_id": release_id, "source_sha": sha}
+          # 동일 실패 버전의 자동 재배포를 반복하지 않습니다.
+          if (
+              os.environ["GITHUB_EVENT_NAME"] == "schedule"
+              and failure.get("release_id") == release_id
+              and changed
+          ):
+              output(changed="false")
+              print("이미 실패한 버전입니다. 원인 수정 후 수동으로 재시도하세요.")
+              raise SystemExit(0)
+
+          plan = {
+              "release_id": release_id,
+              "source_sha": sha,
+          }
           (temporary / "flutter-web-plan.json").write_text(
               json.dumps(plan), encoding="utf-8"
           )
@@ -309,12 +348,99 @@ jobs:
           )
           PY
 
-      - name: Publish Flutter
+      - name: Back up current Flutter files
+        id: backup
         if: steps.plan.outputs.changed == 'true'
+        timeout-minutes: 15
+        env:
+          RELEASE_ID: ${{ steps.plan.outputs.release_id }}
         run: |
           aws cloudfront wait distribution-deployed \
             --id "$CLOUDFRONT_DISTRIBUTION_ID"
 
+          export FLUTTER_BACKUP_PREFIX="backups/flutter-web/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          aws s3 sync "s3://$FLUTTER_WEB_BUCKET/app/" \
+            "s3://$FLUTTER_WEB_BUCKET/$FLUTTER_BACKUP_PREFIX/app/" \
+            --only-show-errors
+
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          bucket = os.environ["FLUTTER_WEB_BUCKET"]
+          prefix = os.environ["FLUTTER_BACKUP_PREFIX"]
+          temporary = Path(os.environ["RUNNER_TEMP"])
+
+          def download_optional(name):
+              destination = temporary / ("backup-" + name)
+              result = subprocess.run([
+                  "aws", "s3api", "get-object",
+                  "--bucket", bucket,
+                  "--key", prefix + "/app/" + name,
+                  str(destination),
+              ], capture_output=True, text=True)
+
+              if result.returncode:
+                  if "NoSuchKey" in result.stderr:
+                      return None
+                  raise RuntimeError(result.stderr)
+
+              return destination.read_bytes()
+
+          index = download_optional("index.html")
+          deployment = download_optional("deployment.json")
+          previous = json.loads(deployment) if deployment is not None else {}
+          previous_id = previous.get("release_id")
+
+          if deployment is not None and index is None:
+              raise RuntimeError("기존 배포 기록은 있지만 index.html이 없습니다.")
+
+          if previous_id:
+              marker = f'name="chagok-flutter-release" content="{previous_id}"'
+              if marker not in index.decode("utf-8"):
+                  raise RuntimeError(
+                      "현재 Flutter 파일과 마지막 성공 기록이 다릅니다. "
+                      "기존 배포 상태를 먼저 확인하세요."
+                  )
+
+          metadata = {
+              "bucket": bucket,
+              "backup_prefix": prefix,
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "candidate_release_id": os.environ["RELEASE_ID"],
+              "previous_release_id": previous_id,
+              "had_index": index is not None,
+              "had_deployment": deployment is not None,
+              "index_sha256": (
+                  hashlib.sha256(index).hexdigest()
+                  if index is not None else ""
+              ),
+          }
+          (temporary / "flutter-backup.json").write_text(
+              json.dumps(metadata), encoding="utf-8"
+          )
+          PY
+
+          aws s3 cp "$RUNNER_TEMP/flutter-backup.json" \
+            "s3://$FLUTTER_WEB_BUCKET/$FLUTTER_BACKUP_PREFIX/manifest.json" \
+            --content-type "application/json" \
+            --cache-control "no-store" \
+            --only-show-errors
+
+          printf 'prefix=%s\n' "$FLUTTER_BACKUP_PREFIX" >> "$GITHUB_OUTPUT"
+
+      - name: Mark publication started
+        id: start
+        if: steps.plan.outputs.changed == 'true'
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Flutter
+        if: steps.plan.outputs.changed == 'true'
+        run: |
           aws s3 sync flutter-source/build/web/ \
             "s3://$FLUTTER_WEB_BUCKET/app/" \
             --exclude "index.html" \
@@ -376,7 +502,7 @@ jobs:
                   "javascript" not in headers.get("Content-Type", "")
                   or "<!doctype html" in body.lower()
               ):
-                  raise SystemExit(f"JavaScript 파일 연결을 확인하세요: {path}")
+                  raise SystemExit(f"JavaScript 연결을 확인하세요: {path}")
 
           request = Request(
               base + "/backend/auth/user",
@@ -393,8 +519,228 @@ jobs:
           print("Flutter /app/, React /, Spring /backend 연결 확인 완료")
           PY
 
+      - name: Record successful Flutter deployment
+        if: steps.plan.outputs.changed == 'true'
+        run: |
           aws s3 cp "$RUNNER_TEMP/flutter-web-plan.json" \
             "s3://$FLUTTER_WEB_BUCKET/app/deployment.json" \
             --content-type "application/json" \
             --cache-control "no-store" \
             --only-show-errors
+
+          echo "### Flutter 배포 성공" >> "$GITHUB_STEP_SUMMARY"
+          echo "- URL: ${PUBLIC_BASE_URL%/}/app/" >> "$GITHUB_STEP_SUMMARY"
+
+  rollback:
+    name: Restore previous Flutter release
+    needs: deploy
+    if: >-
+      always() &&
+      needs.deploy.outputs.changed == 'true' &&
+      (needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    env:
+      FAILED_RELEASE_ID: ${{ needs.deploy.outputs.release_id }}
+      BACKUP_PREFIX: ${{ needs.deploy.outputs.backup_prefix }}
+      PUBLISH_STARTED: ${{ needs.deploy.outputs.publish_started }}
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Record failed deployment
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          started = os.environ["PUBLISH_STARTED"] == "true"
+          failure = {
+              "release_id": os.environ["FAILED_RELEASE_ID"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "backup_prefix": os.environ["BACKUP_PREFIX"],
+              "publish_started": started,
+              "recovered": not started,
+          }
+          Path(
+              os.environ["RUNNER_TEMP"],
+              "flutter-failure.json",
+          ).write_text(json.dumps(failure), encoding="utf-8")
+          PY
+
+          aws s3 cp "$RUNNER_TEMP/flutter-failure.json" \
+            "s3://$FLUTTER_WEB_BUCKET/backups/flutter-web/last-failure.json" \
+            --content-type "application/json" \
+            --cache-control "no-store" \
+            --only-show-errors
+
+      - name: Restore previous Flutter files and verify
+        if: needs.deploy.outputs.publish_started == 'true'
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+
+          bucket = os.environ["FLUTTER_WEB_BUCKET"]
+          prefix = os.environ["BACKUP_PREFIX"]
+          release_id = os.environ["FAILED_RELEASE_ID"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          base = os.environ["PUBLIC_BASE_URL"].rstrip("/")
+          distribution = os.environ["CLOUDFRONT_DISTRIBUTION_ID"]
+          temporary = Path(os.environ["RUNNER_TEMP"])
+
+          def aws(*args):
+              return subprocess.check_output(
+                  ["aws", *args], text=True
+              ).strip()
+
+          if bucket in {
+              os.environ["WEB_BUCKET"],
+              os.environ["DEPLOY_BUCKET"],
+          }:
+              raise RuntimeError("Flutter 전용 버킷인지 확인하세요.")
+
+          # 같은 workflow 실행에서 만든 백업만 사용합니다.
+          # 재시도 시 이전 attempt의 백업을 사용할 수도 있습니다.
+          pattern = r"backups/flutter-web/" + re.escape(run_id) + r"-[0-9]+"
+          if not re.fullmatch(pattern, prefix):
+              raise RuntimeError("백업 경로가 올바르지 않습니다.")
+
+          manifest_file = temporary / "rollback-manifest.json"
+          aws(
+              "s3", "cp",
+              f"s3://{bucket}/{prefix}/manifest.json",
+              str(manifest_file),
+              "--only-show-errors",
+          )
+          metadata = json.loads(manifest_file.read_text(encoding="utf-8"))
+
+          if (
+              metadata.get("bucket") != bucket
+              or metadata.get("backup_prefix") != prefix
+              or metadata.get("run_id") != run_id
+              or metadata.get("candidate_release_id") != release_id
+              or type(metadata.get("had_index")) is not bool
+              or type(metadata.get("had_deployment")) is not bool
+          ):
+              raise RuntimeError("백업 정보가 현재 실패한 배포와 다릅니다.")
+
+          backup = f"s3://{bucket}/{prefix}/app/"
+          live = f"s3://{bucket}/app/"
+
+          # 이전 파일을 복원합니다.
+          # 새 해시 파일은 남겨 열려 있던 탭의 요청도 처리할 수 있게 합니다.
+          aws(
+              "s3", "sync", backup, live,
+              "--exclude", "index.html",
+              "--exclude", "deployment.json",
+              "--only-show-errors",
+          )
+
+          # 진입점은 다른 파일 복원 후 마지막에 바꿉니다.
+          if metadata["had_index"]:
+              aws(
+                  "s3", "cp",
+                  backup + "index.html", live + "index.html",
+                  "--content-type", "text/html; charset=utf-8",
+                  "--cache-control", "no-store",
+                  "--only-show-errors",
+              )
+          else:
+              aws(
+                  "s3", "rm", live + "index.html",
+                  "--only-show-errors",
+              )
+
+          if metadata["had_deployment"]:
+              aws(
+                  "s3", "cp",
+                  backup + "deployment.json", live + "deployment.json",
+                  "--content-type", "application/json",
+                  "--cache-control", "no-store",
+                  "--only-show-errors",
+              )
+          else:
+              aws(
+                  "s3", "rm", live + "deployment.json",
+                  "--only-show-errors",
+              )
+
+          invalidation = json.loads(aws(
+              "cloudfront", "create-invalidation",
+              "--distribution-id", distribution,
+              "--paths",
+              "/app", "/app/*",
+              "/firebase-messaging-sw.js",
+              "/firebase-push-config.js",
+          ))["Invalidation"]["Id"]
+
+          aws(
+              "cloudfront", "wait", "invalidation-completed",
+              "--distribution-id", distribution,
+              "--id", invalidation,
+          )
+
+          if metadata["had_index"]:
+              request = Request(
+                  base + "/app/?rollback=" + run_id,
+                  headers={"Accept-Encoding": "identity"},
+              )
+              with urlopen(request, timeout=30) as response:
+                  restored = response.read()
+
+              if hashlib.sha256(restored).hexdigest() != metadata["index_sha256"]:
+                  raise RuntimeError("복구된 Flutter 화면 검증에 실패했습니다.")
+
+              message = "이전 Flutter 화면 복구를 확인했습니다."
+          else:
+              message = (
+                  "첫 배포여서 이전 화면이 없습니다. "
+                  "새 index.html과 배포 성공 기록을 제거했습니다."
+              )
+
+          # 복구 완료를 기록하여 다음 수동 배포/새 버전을 허용합니다.
+          failure = {
+              "release_id": release_id,
+              "run_id": run_id,
+              "backup_prefix": prefix,
+              "publish_started": True,
+              "recovered": True,
+          }
+          failure_file = temporary / "flutter-failure.json"
+          failure_file.write_text(json.dumps(failure), encoding="utf-8")
+          aws(
+              "s3", "cp",
+              str(failure_file),
+              f"s3://{bucket}/backups/flutter-web/last-failure.json",
+              "--content-type", "application/json",
+              "--cache-control", "no-store",
+              "--only-show-errors",
+          )
+
+          print(message)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("### Flutter 배포 실패 처리\n")
+              summary.write("- " + message + "\n")
+              summary.write("- 원인 수정 후 수동 재시도 또는 새 커밋으로 진행하세요.\n")
+          PY
+
+      - name: Report unchanged live site
+        if: needs.deploy.outputs.publish_started != 'true'
+        run: |
+          echo "게시 전에 실패하여 기존 Flutter 파일은 변경되지 않았습니다."
+          echo "### 게시 전 실패" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 기존 Flutter 화면을 유지합니다." >> "$GITHUB_STEP_SUMMARY"
