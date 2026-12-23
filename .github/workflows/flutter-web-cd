@@ -1,0 +1,400 @@
+name: CHAGOK Flutter Web CD
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 같은 버전도 다시 배포
+        type: boolean
+        default: false
+
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: chagok-flutter-web
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || vars.FLUTTER_WEB_CD_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_PAGER: ''
+      WEB_BUCKET: ${{ vars.WEB_BUCKET }}
+      DEPLOY_BUCKET: ${{ vars.DEPLOY_BUCKET }}
+      CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+      PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+      FLUTTER_WEB_BUCKET: ${{ vars.FLUTTER_WEB_BUCKET }}
+      FLUTTER_FIREBASE_PUSH_CONFIG_JS: ${{ vars.FLUTTER_FIREBASE_PUSH_CONFIG_JS }}
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Check Flutter CI and deployment settings
+        id: plan
+        env:
+          FORCE_DEPLOY: ${{ inputs.force }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import Request, urlopen
+
+          def output(**values):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as file:
+                  for key, value in values.items():
+                      file.write(f"{key}={value}\n")
+
+          def github(path):
+              request = Request(
+                  "https://api.github.com/" + path,
+                  headers={
+                      "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              with urlopen(request, timeout=30) as response:
+                  return json.load(response)
+
+          repo = "ericj706/chagok_flutter"
+          sha = github(f"repos/{repo}/commits/main")["sha"]
+          query = urlencode({
+              "branch": "main",
+              "event": "push",
+              "head_sha": sha,
+              "per_page": 30,
+          })
+          runs = github(
+              f"repos/{repo}/actions/workflows/flutter-ci.yml/runs?{query}"
+          )["workflow_runs"]
+
+          passing = any(
+              run["head_sha"] == sha
+              and run["event"] == "push"
+              and run["head_branch"] == "main"
+              and run["status"] == "completed"
+              and run["conclusion"] == "success"
+              for run in runs
+          )
+
+          if not passing:
+              output(changed="false")
+              message = f"Flutter main {sha[:12]}의 성공한 push CI가 없습니다."
+              if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+                  raise SystemExit(message)
+              print(message)
+              raise SystemExit(0)
+
+          bucket = os.environ["FLUTTER_WEB_BUCKET"]
+          distribution_id = os.environ["CLOUDFRONT_DISTRIBUTION_ID"]
+          base = os.environ["PUBLIC_BASE_URL"].rstrip("/")
+
+          if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", bucket):
+              raise SystemExit("Flutter 버킷 이름을 확인하세요.")
+
+          if bucket in {
+              os.environ["WEB_BUCKET"],
+              os.environ["DEPLOY_BUCKET"],
+          }:
+              raise SystemExit("Flutter 전용 S3 버킷을 지정하세요.")
+
+          distribution = json.loads(subprocess.check_output([
+              "aws", "cloudfront", "get-distribution",
+              "--id", distribution_id,
+          ], text=True))["Distribution"]
+
+          cfg = distribution["DistributionConfig"]
+          parsed = urlsplit(base)
+          allowed_hosts = {
+              distribution["DomainName"],
+              *cfg.get("Aliases", {}).get("Items", []),
+          }
+
+          if (
+              parsed.scheme != "https"
+              or parsed.hostname not in allowed_hosts
+              or parsed.path
+              or parsed.query
+              or parsed.fragment
+          ):
+              raise SystemExit("PUBLIC_BASE_URL에는 기존 CloudFront 루트 주소를 넣으세요.")
+
+          origins = {
+              item["Id"]: item
+              for item in cfg["Origins"]["Items"]
+          }
+          behaviors = {
+              item["PathPattern"]: item
+              for item in cfg.get("CacheBehaviors", {}).get("Items", [])
+          }
+
+          required_paths = (
+              "/app",
+              "/app/*",
+              "/firebase-messaging-sw.js",
+              "/firebase-push-config.js",
+          )
+
+          target_ids = set()
+          for path in required_paths:
+              behavior = behaviors.get(path)
+              if not behavior:
+                  raise SystemExit(f"CloudFront 동작이 없습니다: {path}")
+
+              target_ids.add(behavior["TargetOriginId"])
+              functions = behavior.get(
+                  "FunctionAssociations", {}
+              ).get("Items", [])
+
+              if not any(
+                  item["EventType"] == "viewer-request"
+                  for item in functions
+              ):
+                  raise SystemExit(f"뷰어 요청 Function을 연결하세요: {path}")
+
+          if len(target_ids) != 1:
+              raise SystemExit("Flutter 동작 네 개는 같은 Flutter 원본을 사용해야 합니다.")
+
+          target_id = next(iter(target_ids))
+          origin = origins[target_id]
+
+          if not origin["DomainName"].startswith(bucket + ".s3."):
+              raise SystemExit("Flutter 동작의 S3 원본을 확인하세요.")
+
+          if origin.get("OriginPath", ""):
+              raise SystemExit("Flutter S3 원본 경로는 비워두세요.")
+
+          if cfg["DefaultCacheBehavior"]["TargetOriginId"] == target_id:
+              raise SystemExit("기본 동작은 기존 React 원본을 사용해야 합니다.")
+
+          fingerprint = {
+              "source_sha": sha,
+              "workflow_sha": os.environ["GITHUB_SHA"],
+              "base_url": base,
+              "prefix": "app/",
+              "firebase_config": os.environ.get(
+                  "FLUTTER_FIREBASE_PUSH_CONFIG_JS", ""
+              ),
+          }
+          release_id = hashlib.sha256(
+              json.dumps(fingerprint, sort_keys=True).encode()
+          ).hexdigest()[:24]
+
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          previous_file = temporary / "flutter-previous.json"
+          result = subprocess.run([
+              "aws", "s3api", "get-object",
+              "--bucket", bucket,
+              "--key", "app/deployment.json",
+              str(previous_file),
+          ], capture_output=True, text=True)
+
+          previous = {}
+          if result.returncode == 0:
+              previous = json.loads(previous_file.read_text())
+          elif "NoSuchKey" not in result.stderr:
+              raise SystemExit(result.stderr)
+
+          force = os.environ.get("FORCE_DEPLOY", "").lower() == "true"
+          changed = force or previous.get("release_id") != release_id
+
+          plan = {"release_id": release_id, "source_sha": sha}
+          (temporary / "flutter-web-plan.json").write_text(
+              json.dumps(plan), encoding="utf-8"
+          )
+
+          output(
+              changed=str(changed).lower(),
+              sha=sha,
+              release_id=release_id,
+          )
+          print(f"Flutter source: {sha}")
+          print(f"Deployment required: {changed}")
+          PY
+
+      - name: Checkout exact Flutter source
+        if: steps.plan.outputs.changed == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ericj706/chagok_flutter
+          ref: ${{ steps.plan.outputs.sha }}
+          path: flutter-source
+          persist-credentials: false
+
+      - name: Set up Flutter
+        if: steps.plan.outputs.changed == 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+          cache: true
+
+      - name: Prepare Firebase configuration
+        if: steps.plan.outputs.changed == 'true'
+        working-directory: flutter-source
+        run: |
+          cp config/firebase_options.dart.example lib/firebase_options.dart
+
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          config = os.environ.get(
+              "FLUTTER_FIREBASE_PUSH_CONFIG_JS", ""
+          ).strip()
+
+          if not config:
+              config = Path(
+                  "config/firebase-push-config.js.example"
+              ).read_text(encoding="utf-8")
+
+          config += '\nglobalThis.chagokAppBasePath = "/app/";\n'
+
+          Path("web/firebase-push-config.js").write_text(
+              config, encoding="utf-8"
+          )
+          PY
+
+          flutter pub get --enforce-lockfile
+
+      - name: Build Flutter for app path
+        if: steps.plan.outputs.changed == 'true'
+        working-directory: flutter-source
+        run: |
+          flutter build web --release --web-content-hash \
+            --base-href=/app/ \
+            --dart-define="API_BASE_URL=${PUBLIC_BASE_URL%/}/backend"
+
+      - name: Stamp release
+        if: steps.plan.outputs.changed == 'true'
+        env:
+          RELEASE_ID: ${{ steps.plan.outputs.release_id }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          index = Path("flutter-source/build/web/index.html")
+          html = index.read_text(encoding="utf-8")
+
+          if "</head>" not in html or 'href="/app/"' not in html:
+              raise SystemExit("Flutter base href가 /app/인지 확인하세요.")
+
+          marker = (
+              '<meta name="chagok-flutter-release" content="'
+              + os.environ["RELEASE_ID"] + '">'
+          )
+          index.write_text(
+              html.replace("</head>", marker + "\n</head>", 1),
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Publish Flutter
+        if: steps.plan.outputs.changed == 'true'
+        run: |
+          aws cloudfront wait distribution-deployed \
+            --id "$CLOUDFRONT_DISTRIBUTION_ID"
+
+          aws s3 sync flutter-source/build/web/ \
+            "s3://$FLUTTER_WEB_BUCKET/app/" \
+            --exclude "index.html" \
+            --exclude "deployment.json" \
+            --cache-control "no-cache,max-age=0,must-revalidate" \
+            --only-show-errors
+
+          aws s3 cp flutter-source/build/web/index.html \
+            "s3://$FLUTTER_WEB_BUCKET/app/index.html" \
+            --content-type "text/html; charset=utf-8" \
+            --cache-control "no-store" \
+            --only-show-errors
+
+          INVALIDATION_ID="$(aws cloudfront create-invalidation \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+            --paths '/app' '/app/*' \
+              '/firebase-messaging-sw.js' '/firebase-push-config.js' \
+            --query Invalidation.Id \
+            --output text)"
+
+          aws cloudfront wait invalidation-completed \
+            --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+            --id "$INVALIDATION_ID"
+
+      - name: Verify customer web and existing routes
+        if: steps.plan.outputs.changed == 'true'
+        env:
+          RELEASE_ID: ${{ steps.plan.outputs.release_id }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+
+          base = os.environ["PUBLIC_BASE_URL"].rstrip("/")
+          release_id = os.environ["RELEASE_ID"]
+
+          def read(path):
+              with urlopen(base + path, timeout=30) as response:
+                  return response.read().decode("utf-8"), response.headers
+
+          html, _ = read("/app/?release=" + release_id)
+          marker = f'name="chagok-flutter-release" content="{release_id}"'
+          if marker not in html:
+              raise SystemExit("/app/에서 새 Flutter 화면이 제공되지 않습니다.")
+
+          react, _ = read("/")
+          if 'name="chagok-release"' not in react:
+              raise SystemExit("기존 React 루트 화면을 확인하세요.")
+
+          for path in (
+              "/app/flutter_bootstrap.js",
+              "/firebase-messaging-sw.js",
+              "/firebase-push-config.js",
+          ):
+              body, headers = read(path)
+              if (
+                  "javascript" not in headers.get("Content-Type", "")
+                  or "<!doctype html" in body.lower()
+              ):
+                  raise SystemExit(f"JavaScript 파일 연결을 확인하세요: {path}")
+
+          request = Request(
+              base + "/backend/auth/user",
+              headers={"Origin": base, "Accept": "application/json"},
+          )
+          try:
+              with urlopen(request, timeout=30):
+                  raise SystemExit("익명 API 요청의 401 응답을 확인하지 못했습니다.")
+          except HTTPError as error:
+              body = json.loads(error.read().decode("utf-8"))
+              if error.code != 401 or body.get("status") != 401:
+                  raise SystemExit("기존 Spring API 연결을 확인하세요.")
+
+          print("Flutter /app/, React /, Spring /backend 연결 확인 완료")
+          PY
+
+          aws s3 cp "$RUNNER_TEMP/flutter-web-plan.json" \
+            "s3://$FLUTTER_WEB_BUCKET/app/deployment.json" \
+            --content-type "application/json" \
+            --cache-control "no-store" \
+            --only-show-errors
