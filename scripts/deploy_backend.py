@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -23,6 +24,11 @@ CURRENT = ROOT / "current"
 PREVIOUS = ROOT / "previous"
 SERVICES = ["chagok-python.service", "chagok-spring.service"]
 RID = re.compile(r"[0-9a-f]{24}")
+RELEASE_DIRECTORY = re.compile(r"[0-9a-f]{24}\.[a-z0-9_]{8}")
+
+
+class BackendRestoreError(RuntimeError):
+    """Keep release files when service recovery could not be completed."""
 
 
 def load_environment(path='/etc/chagok/spring.env'):
@@ -105,6 +111,43 @@ def target(link):
     if ROOT / "releases" not in value.parents:
         raise ValueError("Release link points outside /opt/chagok/releases.")
     return value
+
+
+def cleanup_releases():
+    """Prune managed release folders while the caller holds the deployment lock."""
+    releases = ROOT / 'releases'
+    try:
+        if releases.is_symlink():
+            raise ValueError('The releases directory must not be a symbolic link.')
+        directory = releases.resolve(strict=True)
+        protected = set()
+        for link in (CURRENT, PREVIOUS):
+            if link.exists() and not link.is_symlink():
+                raise ValueError('Cannot safely inspect release reference: ' + str(link))
+            value = target(link)
+            if value is not None:
+                protected.add(value)
+        candidates = sorted(releases.iterdir())
+    except (OSError, ValueError, RuntimeError) as error:
+        print('Release cleanup skipped: ' + str(error), file=sys.stderr)
+        return
+
+    for candidate in candidates:
+        try:
+            if (not RELEASE_DIRECTORY.fullmatch(candidate.name)
+                    or candidate.is_symlink() or not candidate.is_dir()):
+                continue
+            resolved = candidate.resolve(strict=True)
+            if resolved.parent != directory:
+                continue
+            if any(resolved == value or resolved in value.parents for value in protected):
+                continue
+            shutil.rmtree(resolved)
+            print('Removed unused backend release: ' + candidate.name)
+        except (OSError, ValueError, RuntimeError) as error:
+            # Cleanup errors must not hide the original installation/startup failure.
+            print('Could not remove unused backend release ' + candidate.name + ': '
+                  + str(error), file=sys.stderr)
 
 
 def switch(link, destination):
@@ -191,6 +234,8 @@ def activate(bucket, release_id, models_uri, previous_id='', scope='all'):
         if scope == 'all' and "REPLACE_" in Path(file).read_text(encoding="utf-8"):
             raise RuntimeError("Replace the private environment placeholders first: " + file)
     validate_spring_environment(scope)
+    # Recover space left by interrupted SSM commands before downloading another copy.
+    cleanup_releases()
     work = Path(tempfile.mkdtemp(prefix=release_id + ".", dir=ROOT / "releases"))
     prefix = f"releases/{release_id}"
     archive = work / "backend.tar.gz"
@@ -242,11 +287,6 @@ def activate(bucket, release_id, models_uri, previous_id='', scope='all'):
         switch(PREVIOUS, old)
     switched = False
 
-    def terminate(_number, _frame):
-        raise RuntimeError("Deployment command was interrupted.")
-
-    previous_term = signal.signal(signal.SIGTERM, terminate)
-    previous_int = signal.signal(signal.SIGINT, terminate)
     try:
         switch(CURRENT, work)
         switched = True
@@ -254,11 +294,13 @@ def activate(bucket, release_id, models_uri, previous_id='', scope='all'):
     except BaseException:
         if switched:
             print("Readiness failed; restoring the previous backend version.", file=sys.stderr)
-            restore(old)
+            try:
+                restore(old)
+            except BaseException as error:
+                raise BackendRestoreError(
+                    'Backend recovery failed; release folders were retained for inspection.'
+                ) from error
         raise
-    finally:
-        signal.signal(signal.SIGTERM, previous_term)
-        signal.signal(signal.SIGINT, previous_int)
     print("Backend activated: " + release_id)
 
 
@@ -272,7 +314,12 @@ def rollback(release_id, previous_id):
     old = target(PREVIOUS) if previous_id else None
     if identity(old) != (previous_id or None):
         raise RuntimeError("Previous backend version does not match rollback state.")
-    restore(old)
+    try:
+        restore(old)
+    except BaseException as error:
+        raise BackendRestoreError(
+            'Backend rollback failed; release folders were retained for inspection.'
+        ) from error
     print("Backend rollback completed.")
 
 
@@ -298,10 +345,26 @@ def main():
     import fcntl
     with open("/var/lock/chagok-deploy.lock", "w", encoding="ascii") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if args.mode == "activate":
-            activate(args.bucket, args.release_id, args.models_uri, args.previous_id, args.scope)
-        else:
-            rollback(args.release_id, args.previous_id)
+
+        def terminate(_number, _frame):
+            raise RuntimeError("Deployment command was interrupted.")
+
+        previous_term = signal.signal(signal.SIGTERM, terminate)
+        previous_int = signal.signal(signal.SIGINT, terminate)
+        cleanup_after = True
+        try:
+            if args.mode == "activate":
+                activate(args.bucket, args.release_id, args.models_uri, args.previous_id, args.scope)
+            else:
+                rollback(args.release_id, args.previous_id)
+        except BackendRestoreError:
+            cleanup_after = False
+            raise
+        finally:
+            signal.signal(signal.SIGTERM, previous_term)
+            signal.signal(signal.SIGINT, previous_int)
+            if cleanup_after:
+                cleanup_releases()
 
 
 if __name__ == "__main__":
