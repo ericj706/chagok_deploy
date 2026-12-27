@@ -100,20 +100,12 @@ jobs:
           path: react-source
           persist-credentials: false
 
-      - name: Flutter 소스 가져오기
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ steps.sources.outputs.flutter_repository }}
-          ref: ${{ steps.sources.outputs.flutter_sha }}
-          path: flutter-source
-          persist-credentials: false
-
       - name: 이번 실행의 커밋 기록
         run: |
           {
             echo '## 이번 실행에서 확인한 커밋'
 
-            for part in spring python react flutter; do
+            for part in spring python react; do
               sha="$(git -C "$part-source" rev-parse HEAD)"
               echo "- $part: $sha"
             done
